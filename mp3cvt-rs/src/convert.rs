@@ -90,7 +90,7 @@ impl ProgressListener for NoProgress {
 }
 
 /// Outcome of a successful conversion.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ConvertReport {
     /// The bitrate actually used (after the original's clamp).
     pub bitrate_kbps: i32,
@@ -209,7 +209,6 @@ fn run_encode_loop(
     progress: &mut dyn ProgressListener,
     out: &mut dyn std::io::Write,
 ) -> CvtResult<(usize, u64, u64)> {
-    use std::io::Write as _;
     let total = track.samples.len();
     let channels = track.channels.max(1) as u64;
     let mut pcm_per_channel: u64 = 0;

@@ -378,8 +378,13 @@ impl PthreadHook {
         }
         engine.enable_debug(enable_debug);
         engine.enable_sigsegv_protection(false);
-        engine.refresh();
+        // The native calls refresh before unblock; in this port a
+        // refresh issued while blocked is deferred (see the engine's
+        // blocked_refresh_defers semantics), so the refresh is issued
+        // right after unblocking — the observable end state matches
+        // the native: hooks applied before install returns.
         engine.unblock_refresh();
+        engine.refresh();
         engine.so_load_monitor_mut().resume();
         self.install_state = InstallState::Installed;
         Ok(InstallOutcome::Installed)

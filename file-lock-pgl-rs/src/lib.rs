@@ -164,7 +164,7 @@ impl FileLock {
         }
     }
 
-    fn try_lock_range(&self, start: u64, len: u64) -> bool {
+    fn try_lock_range_impl(&self, start: u64, len: u64) -> bool {
         let t = table();
         let mut state = t.state.lock().unwrap_or_else(|p| p.into_inner());
         if Self::can_lock(&state, &self.key, self.owner, start, len) {
@@ -212,7 +212,7 @@ impl FileLock {
     /// the original, which converts the `fcntl` result to a boolean
     /// (`(~ret) >> 31`) and never throws here.
     pub fn try_lock(&self) -> bool {
-        self.try_lock_range(0, 0)
+        self.try_lock_range_impl(0, 0)
     }
 
     /// `nLockFileSegment(int fd, int start)`: blocking write lock of
@@ -235,7 +235,7 @@ impl FileLock {
     /// Extension beyond the original: non-blocking write lock of an
     /// arbitrary byte range; `false` on contention.
     pub fn try_lock_range(&self, start: u64, len: u64) -> bool {
-        self.try_lock_range(start, len)
+        self.try_lock_range_impl(start, len)
     }
 
     /// Whether this handle currently holds any lock on its file.
