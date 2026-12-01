@@ -450,28 +450,25 @@ const ASC_RATES: [u32; 13] = [
 /// [explicit rate(24) when index == 15] channelConfiguration(4).
 /// SBR/PS extensions after the GASpecificConfig are not interpreted.
 pub fn parse_asc(asc: &[u8]) -> Option<(u32, u8)> {
-    if asc.len() < 2 {
-        return None;
+    // MSB-first bit reader over the ASC bytes.
+    fn get_bits(asc: &[u8], pos: usize, n: usize) -> Option<u32> {
+        let mut v: u32 = 0;
+        for i in 0..n {
+            let bit = pos + i;
+            let byte = *asc.get(bit / 8)?;
+            v = (v << 1) | ((byte >> (7 - (bit % 8))) & 1) as u32;
+        }
+        Some(v)
     }
-    let bits = ((asc[0] as u32) << 16) | ((asc[1] as u32) << 8) | asc.get(2).copied().unwrap_or(0) as u32;
-    let sf_index = ((bits >> 19) & 0xf) as usize;
-    let rate = if sf_index == 15 {
-        if asc.len() < 5 {
-            return None;
-        }
-        ((asc[2] as u32) << 16) | ((asc[3] as u32) << 8) | asc[4] as u32
+    let _audio_object_type = get_bits(asc, 0, 5)?;
+    let sf_index = get_bits(asc, 5, 4)? as usize;
+    let (rate, chan_pos) = if sf_index == 15 {
+        // Explicit 24-bit sampling frequency follows the index.
+        (get_bits(asc, 9, 24)?, 33)
     } else {
-        *ASC_RATES.get(sf_index)?
+        (*ASC_RATES.get(sf_index)?, 9)
     };
-    let channels = if sf_index == 15 {
-        // channelConfiguration follows the 24-bit explicit rate.
-        if asc.len() < 6 {
-            return None;
-        }
-        (asc[5] >> 3) & 0xf
-    } else {
-        ((bits >> 15) & 0xf) as u8
-    };
+    let channels = get_bits(asc, chan_pos, 4)? as u8;
     Some((rate, channels))
 }
 
