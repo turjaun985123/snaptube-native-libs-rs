@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-all-crates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (stable, with clippy + rustfmt)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: cargo test + clippy for every crate
+        shell: bash
+        run: |
+          set -u
+          fail=0
+          found=0
+          for manifest in */Cargo.toml; do
+            [ -f "$manifest" ] || continue
+            crate_dir=$(dirname "$manifest")
+            found=1
+            echo "=================================================="
+            echo "CRATE: $crate_dir"
+            echo "=================================================="
+            if ! cargo test --manifest-path "$manifest"; then
+              echo "::error::cargo test FAILED for $crate_dir"
+              fail=1
+            fi
+            if ! cargo clippy --manifest-path "$manifest" --all-targets; then
+              echo "::error::cargo clippy FAILED for $crate_dir"
+              fail=1
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::error::No crates found"
+            exit 1
+          fi
+          exit $fail

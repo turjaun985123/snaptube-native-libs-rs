@@ -1,0 +1,12 @@
+[package]
+name = "zstd-jni-rs"
+version = "1.5.7-11"
+edition = "2021"
+description = "Pure-Rust clean-room port (subset) of libzstd-jni-1.5.7-11.so, the Zstandard JNI binding shipped in the SnapTube APK"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "zstd_jni"
+path = "src/lib.rs"
+
+[dependencies]

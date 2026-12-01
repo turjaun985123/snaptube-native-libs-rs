@@ -1,0 +1,19 @@
+[package]
+name = "buffer-pgl-rs"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust, zero-dependency port of ByteDance Pangle's libbuffer_pgl.so (GeckoX MMapBuffer / MemoryBuffer / MReMapBuffer): file-backed byte buffers with the original's create/read/write/flush semantics and error messages."
+license = "MIT OR Apache-2.0"
+keywords = ["buffer", "mmap", "geckox", "pangle", "snaptube"]
+categories = ["data-structures"]
+
+[lib]
+name = "buffer_pgl"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,12 @@
+[package]
+name = "tt-ugen-layout-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust port of the layout-model core of libtt_ugen_layout.so (ByteDance UGen's vendored Facebook Yoga) from the SnapTube APK"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "tt_ugen_layout"
+path = "src/lib.rs"
+
+[dependencies]

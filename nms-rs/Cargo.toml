@@ -1,0 +1,19 @@
+[package]
+name = "nms-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust, zero-dependency API-level port of ByteDance Pangle SSDK's libnms.so (com.pgl.ssdk.ces.a.meta dispatcher) as shipped in the SnapTube APK: recovered meta() opcode surface, PglSSConfig/PglSSManager model, endpoint builders and Base64."
+license = "MIT OR Apache-2.0"
+keywords = ["pangle", "bytedance", "ssdk", "snaptube", "reverse-engineering"]
+categories = ["api-bindings"]
+
+[lib]
+name = "nms"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

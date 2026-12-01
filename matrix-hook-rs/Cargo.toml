@@ -1,0 +1,19 @@
+[package]
+name = "matrix-hook-rs"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust, zero-dependency, API-level port of Tencent Matrix's libmatrix-hookcommon.so + libmatrix-pthreadhook.so (SnapTube APK, armeabi-v7a only): the xHook PLT/GOT hook-registration model, HookManager lifecycle, SO-load monitor, and the pthread_create stack-shrink hook bookkeeping. No machine-code or PLT patching (documented out of scope)."
+license = "MIT OR Apache-2.0"
+keywords = ["matrix", "xhook", "plt-hook", "pthread", "snaptube"]
+categories = ["development-tools::profiling"]
+
+[lib]
+name = "matrix_hook"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,12 @@
+[package]
+name = "imagehash-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust port of SnapTube's libimagehash.so (com.dywx.imagehash.ImageHash): 64-bit perceptual hash (DCT pHash), difference hash (dHash) and a 16-bucket grayscale histogram over Android bitmap pixels"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "imagehash"
+path = "src/lib.rs"
+
+[dependencies]

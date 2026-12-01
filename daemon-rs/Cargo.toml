@@ -1,0 +1,19 @@
+[package]
+name = "daemon-rs"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust, zero-dependency, safe API model of SnapTube's libdaemon_api20.so / libdaemon_api21.so (MarsDaemon-style keep-alive JNI): recovered parameter handling, plan builders and protocol constants for both variants. No fork/exec/kill is performed."
+license = "MIT OR Apache-2.0"
+keywords = ["daemon", "jni", "snaptube", "android"]
+categories = ["data-structures"]
+
+[lib]
+name = "daemon"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

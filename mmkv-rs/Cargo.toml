@@ -1,0 +1,12 @@
+[package]
+name = "mmkv-rs"
+version = "1.3.14"
+edition = "2021"
+description = "Pure-Rust, zero-dependency port of the MMKV (Tencent) on-disk key-value format, reverse-engineered from SnapTube's libmmkv.so v1.3.14"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "mmkv"
+path = "src/lib.rs"
+
+[dependencies]

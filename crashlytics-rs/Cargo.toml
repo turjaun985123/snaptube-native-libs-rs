@@ -1,0 +1,19 @@
+[package]
+name = "crashlytics-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust, zero-dependency port of the Firebase Crashlytics NDK native libraries (libcrashlytics, libcrashlytics-common, libcrashlytics-handler, libcrashlytics-trampoline) from the SnapTube APK: Crashpad minidump container, Crashpad report-database layout, breadcrumb/custom-key session context, and the JNI-equivalent facade. Signal-handler machinery is documented, not reimplemented."
+license = "MIT OR Apache-2.0"
+keywords = ["crashpad", "crashlytics", "minidump", "snaptube", "firebase"]
+categories = ["development-tools::debugging"]
+
+[lib]
+name = "crashlytics"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true

@@ -1,0 +1,12 @@
+[package]
+name = "pglarmor-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust port of the recovered API surface of ByteDance Pangle's libpglarmor.so (PglCryptUtils 'cypher 4' JNI bridge), from static reverse engineering of the SnapTube APK. Core cipher is obfuscated in the original and is an explicitly unsupported operation here."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "pglarmor"
+path = "src/lib.rs"
+
+[dependencies]

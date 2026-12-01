@@ -1,0 +1,12 @@
+[package]
+name = "mp3cvt-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust, zero-dependency port of SnapTube's libmp3cvt.so (M4A/AAC -> MP3 conversion pipeline, MP4 metadata, DASH-MP4 detection/combining)"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "mp3cvt"
+path = "src/lib.rs"
+
+[dependencies]

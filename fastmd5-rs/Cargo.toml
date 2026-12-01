@@ -1,0 +1,19 @@
+[package]
+name = "fastmd5-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "Pure-Rust, zero-dependency port of SnapTube's libfastmd5_v1.so (com.twmacinta.util.MD5 Transform_native): the standard RFC 1321 MD5 block transform, plus a complete from-scratch MD5 hasher with the same update/final semantics as the Java side."
+license = "MIT OR Apache-2.0"
+keywords = ["md5", "hash", "jni", "snaptube"]
+categories = ["cryptography", "algorithms"]
+
+[lib]
+name = "fastmd5"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
