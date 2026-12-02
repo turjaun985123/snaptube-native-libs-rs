@@ -3,7 +3,9 @@
 A pure-Rust, zero-dependency, `#![forbid(unsafe_code)]` **API model** of
 SnapTube's two daemon/keep-alive JNI libraries, `libdaemon_api20.so` and
 `libdaemon_api21.so` (arm64-v8a, from the SnapTube APK under
-`~/workspace/snaptube-re/apk/`). One crate covers both variants.
+`~/workspace/snaptube-re/apk/`). One crate covers both variants — and,
+since Workstream 9, also implements a real working daemon lifecycle
+mirroring the api21 model (see §8).
 
 > **Verification status: UNVERIFIED — awaiting CI.**
 > Per the project's standing rule, this crate was written without any
@@ -14,15 +16,25 @@ SnapTube's two daemon/keep-alive JNI libraries, `libdaemon_api20.so` and
 
 > **Port scope / safety posture.** The native libraries' real work is
 > Android process manipulation (`fork`, `execlp`, `kill(pid, SIGTERM)`,
-> `flock`, inotify). This port is **not** a reimplementation of those
-> mechanics: it implements the recovered API *semantics* as safe data
-> and pure functions — parameter validation with the original
-> messages, the shared string/SDK helpers, the `/proc`-scan and
-> victim-filter logic over caller-supplied data, the inotify event
-> decoding, and *plan builders* that return the exact argv vectors /
-> handshake parameters the native code constructs, without executing
-> anything. No `fork`, no `exec`, no signals, no file locks, no
-> `/proc` access anywhere in this crate.
+> `flock`, inotify). The original port implemented the recovered API
+> *semantics* as safe data and pure functions — parameter validation
+> with the original messages, the shared string/SDK helpers, the
+> `/proc`-scan and victim-filter logic over caller-supplied data, the
+> inotify event decoding, and *plan builders* that return the exact
+> argv vectors / handshake parameters the native code constructs.
+>
+> **Workstream 9 addition — a real lifecycle.** The crate now also
+> implements a *working* daemon lifecycle mirroring the **api21**
+> model, using only safe `std` APIs (see §8): a helper process is
+> spawned with `std::process::Command`, single instance is enforced
+> with a `std::fs::File` lock, readiness uses indicator files, and
+> stop is graceful (a stop indicator the daemon watches for — it
+> exits itself). **No signal is sent by default**, preserving the
+> api21 posture (api21 has no `kill` import); the one exception,
+> `DaemonHandle::terminate` (`Child::kill` on a self-spawned child),
+> is explicitly opt-in and documented as such. The api20 model parts
+> remain pure data: no `/proc` access, no SIGTERM, no pipe/fork
+> supervision is performed for api20.
 
 ---
 
@@ -336,11 +348,13 @@ the old daemon-executable approach broke).
 | inotify wait | `parse_inotify_event(&[u8]) -> Option<InotifyEvent>`, `event_ends_wait()` (mask == 4 exactly), `INOTIFY_WATCH_MASK = 0xfff` |
 | JNI protocol | constants: `LOG_TAG`, `ON_DAEMON_DEAD_METHOD/DESCRIPTOR`, `CONTEXT_FIELD_*`, `GET_PACKAGE_NAME_*`, `SDK_PROPERTY`, log-message constants verbatim (including `Daed`) |
 
-**Not ported, by design:** actually forking/exec'ing a daemon,
-sending SIGTERM, holding flocks, watching files, reading `/proc`, or
-any JNI/FFI glue. Parameter *roles* for api21's four strings
-(own/peer lock file, own/peer indicator file) are assigned from the
-disassembly call order; the release dex exposes no parameter names.
+**Not ported, by design:** sending SIGTERM, reading `/proc`, or any
+JNI/FFI glue; api20's fork/pipe supervision also remains model-only.
+(Fork/exec-equivalent spawning, file locks and file watching *are*
+now implemented for the api21 lifecycle — see §8.) Parameter
+*roles* for api21's four strings (own/peer lock file, own/peer
+indicator file) are assigned from the disassembly call order; the
+release dex exposes no parameter names.
 
 ## 7. Tests
 
@@ -352,3 +366,50 @@ arities, exact api20 child argv, parent watch plan, scanset/`/proc`
 matching rules, zombie victim filter, `am` argv threshold at
 SDK 16/17/0, lock plan acquire/retry/give-up/out-of-results, observer
 low-byte branch, inotify decoding and mask equality).
+
+`tests/lifecycle.rs` adds end-to-end tests of the real lifecycle
+(§8), run by CI against the `daemon-helper` binary target:
+start → status `Running` + ready indicator exists → second start
+refused with `AlreadyRunning` → graceful stop → daemon exits and
+status reports `Stopped`; plus stop-idempotence on a never-started
+daemon and the detached-daemon stop path (`stop_daemon` after the
+handle is dropped). All synchronisation is polling with generous
+(10–15 s) deadlines, never a fixed sleep alone.
+
+## 8. Real daemon lifecycle (Workstream 9)
+
+A working lifecycle mirroring the **api21** design, safe `std` only,
+zero dependencies, `#![forbid(unsafe_code)]` throughout. Requires
+**Rust ≥ 1.89** (the crate's `rust-version` was raised from 1.74 for
+this) because the single-instance lock uses the stabilised
+`std::fs::File::lock` / `try_lock` / `unlock` API.
+
+Components:
+
+* **Starter** — `DaemonConfig` + `start_daemon(config) ->
+  DaemonHandle`, `daemon_status(config)`, `stop_daemon(config)`.
+  The helper command is configurable (`DaemonConfig::command` +
+  `args`); the starter appends `--work-dir <dir>` and sets the
+  `DAEMON_RS_WORK_DIR` env var.
+* **Daemon side** — `run_daemon_loop(work_dir, poll_interval)` in
+  the library, driven by two front-ends: the `daemon-helper`
+  **binary target** (`src/bin/daemon-helper.rs`, `[[bin]]` in
+  `Cargo.toml`) and `examples/daemon_helper.rs`. The binary target
+  is the one tests use, because Cargo only provides
+  `CARGO_BIN_EXE_<name>` for bin targets — that is why the helper is
+  a bin and not only an example.
+* **Files** (all inside `DaemonConfig::work_dir`): `daemon.lock`,
+  `daemon.ready`, `daemon.stop`, `daemon.pid` (informational only).
+
+### api21 mechanism → implementation / substitution
+
+| api21 native mechanism | This implementation | Honest difference |
+|---|---|---|
+| `lock_file`: `open` (+`O_CREAT 0o400`) then `flock(LOCK_EX)`, fd held for process lifetime | Daemon opens `daemon.lock` (`create`, mode default) and holds `File::try_lock()` for the whole watch loop; lock auto-releases on process exit, as with `flock` | Non-blocking `try_lock` instead of blocking `flock`; file permissions are the platform default, not `0o400` |
+| `doDaemon` own-lock retry loop (3 attempts, `usleep(10000)`) | Single-instance check is a single non-blocking probe: starter's `start_daemon` returns `LifecycleError::AlreadyRunning` if the lock is held; the helper exits with code 3 if it cannot take the lock | No retry loop: with a non-blocking probe a held lock is a definitive "already running", so retrying adds nothing. The recovered retry *plan* remains available as the pure `lock_retry_plan` model |
+| `notify_and_waitfor`: create own indicator, poll for peer indicator every `usleep(1000)`, remove peer's | Daemon creates `daemon.ready` after taking the lock; starter polls for `ready exists && lock held` until `ready_timeout` (default 10 s, 25 ms interval) | One-directional handshake (starter ↔ one daemon) instead of the native mutual two-process handshake; poll interval 25 ms instead of 1 ms |
+| `waitfor_self_observer`: inotify `IN_ALL_EVENTS` watch, wait for `IN_ATTRIB` | **Polling substituted for inotify**: the daemon polls for `daemon.stop` every 25 ms; the starter polls status the same way | `std` has no inotify binding and the crate is zero-dependency, so inotify is not used. The file-based protocol is equivalent; latency is bounded by the poll interval instead of being event-driven |
+| Peer-death detection: peer's lock becomes acquirable ⇒ peer dead (+ `remove(ind1)`, `onDaemonDead` callback) | `daemon_status` reports `Running` only while the lock is held *and* the ready indicator exists; lock-free + indicator = `Stale`, neither = `Stopped`. `DaemonHandle::status` additionally checks child liveness via `Child::try_wait` | No JNI callback exists in this port; status is polled by the caller instead of pushed via `onDaemonDead`. Arbitrary-pid liveness is not probed (no safe `std` API; no `/proc` reads) — only self-spawned children are checked |
+| No `kill` anywhere in api21; daemons exit on their own | Graceful stop only: starter writes `daemon.stop`; the daemon sees it, removes `daemon.ready`/`daemon.pid`, and exits itself. `DaemonHandle::stop` / `stop_daemon` just wait (with timeout) | — (posture preserved) |
+| — (no native equivalent) | `DaemonHandle::terminate()` → `Child::kill()` on the self-spawned child | **Explicit opt-in only**, never called by the start/stop paths; exists for callers whose graceful stop timed out. Documented here and in its rustdoc as a deviation from the api21 posture |
+| api20's `fork` + `execlp("mars_d", …)` | `std::process::Command` spawn of the configured helper | Safe `std` spawn replaces raw fork/exec; used to launch the api21-style helper, not to reproduce api20's pipe protocol (api20 remains a pure model) |

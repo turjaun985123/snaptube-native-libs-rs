@@ -361,17 +361,20 @@ than four inter-dependent crates:
 | `db` | `CrashpadDb`: `settings.dat`, `pending/`/`completed/`, `<uuid>.dmp`/`.meta`, `attachments/`, prepare → write → finish → complete → prune lifecycle |
 | `session` | `SessionContext`: breadcrumb ring buffer, log ring, custom keys, user id, Crashpad-style annotation flattening |
 | `api` | `NativeApi` facade mirroring `external_api_*` + `nativeInit`; `trampoline_plan` mirroring trampoline `main`; `HandlerArgs` parser for the handler CLI |
+| `capture` | `CrashRecorder`: std-only panic-hook crash recorder — on a Rust panic, writes the report/session model plus a minidump-style artifact into the `db` layout (see §7 for what is recovered vs. adapted) |
+| `handler` | `crashpad_handler_main`: the handler CLI behaviour incl. both `argc − 1` calling conventions (trampoline shift, JNI-shim extraction); also exposed as the `crashpad_handler` binary target (`src/bin/crashpad_handler.rs`) |
 
 Pure Rust, `#![forbid(unsafe_code)]`, **zero dependencies**
 (std only, including `std::fs` for the database layout).
 
 ### Limits (explicit)
 
-* **No crash capture.** Signal handling, `sigaltstack` handlers,
-  the `ptrace` broker and the exception-handler server are
-  documented API surface only — they cannot be implemented in safe
-  Rust and are not faked. This crate can *model, write, read and
-  organize* reports; it cannot *produce* one from a real crash.
+* **No native crash capture.** Signal handling, `sigaltstack`
+  handlers, the `ptrace` broker and the exception-handler server
+  cannot be implemented in safe Rust and are not faked — see §7.
+  What this crate produces instead is a *Rust-panic* artifact via
+  the safe panic hook in `capture`; it cannot produce a report from
+  a native crash (SIGSEGV, SIGABRT, …).
 * `settings.dat` / `.meta` encodings are the port's own text formats
   (native byte formats unrecovered — §4.2).
 * Minidump stream payloads are opaque (container recovered, payload
@@ -379,3 +382,101 @@ Pure Rust, `#![forbid(unsafe_code)]`, **zero dependencies**
 * `nativeInit`'s three string arguments are opaque (order recovered,
   meanings not — §3.4).
 * Breadcrumb/log capacities (100 each) are port choices.
+
+## 7. Platform boundary — signal / ptrace capture
+
+This section is the precise boundary between the original pipeline
+and this crate. Nothing on the "original" side of the table is
+implemented here, and nothing on the "this crate" side should be
+mistaken for it.
+
+### What the original does
+
+* **In-process signal handling (client side).**
+  `libcrashlytics-common.so` exports `install_signal_handler_linker`
+  and `install_signal_handler_java`; Crashpad's client installs
+  handlers for fatal signals with `sigaction` on an alternate
+  signal stack (`sigaltstack`), using `sigemptyset` & friends
+  (imports and `util/posix/signals.cc` are direct evidence; the
+  exact signal list was not enumerated from this stripped build).
+  When a fatal signal arrives, the handler runs *in the crashing
+  process*, on the alternate stack, under async-signal-safety
+  constraints.
+* **Out-of-process handling (handler side).**
+  `CrashpadHandlerMain` in common runs Crashpad's
+  exception-handler server (`handler/linux/exception_handler_server.cc`):
+  it waits on a socket for a client crash notification,
+  `ptrace`-attaches to the crashing process, reads its memory via
+  `/proc/<pid>/mem`-style access, snapshots threads / registers /
+  memory / modules (`snapshot/linux/*`), writes the minidump from
+  that snapshot (`minidump/*_writer.cc`), and can signal the
+  crashing process (`tgkill` import). The handler runs as its own
+  process — reached through the trampoline PIE or the
+  `app_process` JNI shim (§3.1–3.2) — precisely so it survives the
+  client it inspects.
+* **Result:** a minidump whose streams are binary snapshots of a
+  real native crash: register contexts, thread stacks, memory
+  regions, loaded modules, the faulting signal/exception code
+  (annotations `Crashpad.ExceptionCode.Android`, …).
+
+### What this crate does instead
+
+* **A panic hook, and only a panic hook** (`src/capture.rs`).
+  `CrashRecorder::install_panic_hook` registers a
+  `std::panic::set_hook` closure. When a *Rust panic* unwinds (in
+  any thread), the hook builds a `PanicRecord` from the panic
+  payload, `Location` and current thread name, snapshots the
+  crate's `SessionContext` (breadcrumbs, logs, custom keys, user
+  id), and writes a crash artifact through the recovered database
+  lifecycle (`prepare_report` → `write_dump` → `finish_report`,
+  `pending/<uuid>.dmp` + `pending/<uuid>.meta`, annotations
+  `crash.kind=rust_panic`, `capture.mechanism=panic_hook`,
+  `panic.message`, `panic.thread`, `panic.location`). It then
+  chains to the previously installed hook, so normal panic
+  reporting still happens. All errors inside the hook are ignored:
+  a hook must never panic.
+* **A minidump-*style* artifact.** The `.dmp` is the recovered
+  container (§4.1: `MDMP` header + stream directory, written by
+  `minidump::Minidump`), but its payloads are the port's own text
+  encodings: the exception stream carries `kind` / `message` /
+  `thread` / `location` fields, and breadcrumbs/session data ride
+  in two port-private stream types (`capture::panic_stream_type`,
+  deliberately outside the standard numbering). There are no
+  registers, no fault address, no signal number and no stack
+  memory in it, because a Rust panic has none of those to record —
+  and none are fabricated.
+* **The handler CLI, without the server** (`src/handler.rs`,
+  binary target `crashpad_handler`). Argument parsing, `--help`,
+  `--version`, the required-`--database` check and both recovered
+  `argc − 1` conventions are implemented exactly:
+  the trampoline's `CrashpadHandlerMain(argc − 1, argv + 1)` shift
+  (library path becomes the handler's `argv[0]`) and the JNI shim's
+  variant (element 1, the common-library path, is extracted and
+  *not* forwarded; the handler still receives `argc − 1`
+  arguments). A successfully parsed invocation opens the database
+  and reports its state — then stops. The server loop is the
+  boundary, not a stub pretending to serve.
+
+### Why
+
+Every mechanism on the original side is impossible in this crate's
+terms, by construction:
+
+* Installing a signal handler, running code on an alternate signal
+  stack, and doing anything async-signal-safe requires `unsafe`
+  (raw `sigaction`, raw pointers, FFI to libc). The same holds for
+  `ptrace`, reading another process's memory, and the client-socket
+  protocol between a dying process and its handler.
+* This crate is `#![forbid(unsafe_code)]` with zero dependencies —
+  not merely a policy of avoiding `unsafe`, but a compiler-enforced
+  ban with no FFI surface at all. There is no safe-Rust API for any
+  of the above, in std or (under the zero-dependency rule) anywhere
+  else.
+* A panic hook is the strongest crash-adjacent hook std *does*
+  offer in safe Rust: it observes every Rust panic process-wide,
+  with the message, location and thread, while the process is still
+  coherent enough to take a mutex, format strings and write files
+  — none of which a signal handler in a crashed process may safely
+  do. It is therefore the honest safe-Rust substitute: narrower
+  (panics only, no native faults, no post-mortem snapshot) and
+  labelled as such everywhere it appears.

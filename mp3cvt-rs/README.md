@@ -203,6 +203,9 @@ DASH combiner.
   and writes a plain MP4 with the same `stsd` and sample bytes.
   Returns the number of samples written (the original's `jlong`
   semantics were not recovered — see §4).
+- **The codec cores — now implemented in pure Rust** (see §6a).
+  `convert_m4a_to_mp3` runs them end to end; the `AacDecoder` /
+  `Mp3Encoder` traits remain as substitution points.
 
 ### `parse_asc` notes (REA audit of `AudioSpecificConfigFromBitfile`, ELF `0x5170c`)
 
@@ -225,16 +228,83 @@ Two audit findings concern what happens after the fields are read:
   binary does; the deviation is kept deliberately and recorded here
   rather than silently matching an unrecovered downstream value.
 
+## 6a. The codecs (implemented 2026-12-02)
+
+Both codec cores are implemented in pure Rust, std-only, zero
+dependencies, under the crate's `#![forbid(unsafe_code)]`. They were
+developed against Python reference prototypes validated with the
+system FFmpeg as the ground-truth oracle (FFmpeg decoded the
+prototypes' output; the prototypes decoded FFmpeg's), then ported to
+Rust line-for-line. The Rust code itself is **unverified until CI
+runs the tests** (see the status note at the top).
+
+### AAC-LC decoder (`src/aac.rs`, tables in `src/aac_tables.rs`)
+
+FAAD2's role, for the Low Complexity profile: Huffman spectral
+decoding (books 1–11 + the scalefactor book), section/scalefactor
+parsing, pulse data, PNS (spec LCG, band-energy normalized), TNS
+(parse + LPC synthesis), MS and intensity joint stereo, all four
+window sequences with sine and Kaiser–Bessel-derived windows
+(FFmpeg's `kbd_window_init` construction, Princen–Bradley exact),
+and the IMDCT filterbank with overlap-add. SCE, CPE (common-window
+and independent), and LFE elements are decoded; DSE and PCE are
+skipped by walking their fields; FIL elements are skipped; CCE is
+rejected. Entry points: `LcAacDecoder` (the pipeline trait, fed raw
+MP4 samples after `configure` from the AudioSpecificConfig) and
+`decode_adts_stream` (whole ADTS streams).
+
+Prototype validation vs FFmpeg's decoder (correlation / RMS ratio of
+the decoded PCM): test tones 0.988 / 1.000; steady stereo tone
+0.989 / 1.000; tonal bursts 0.982 / 1.000; mono impulse train
+(PNS-heavy, pathological) 0.913 / 0.932; stereo impulse train
+0.803 / 0.817. All 87 frames of the four validation streams parsed
+bit-exactly. Known residuals: the PNS pseudo-random sequence is the
+spec LCG but is not bit-matched to FFmpeg's generator, so PNS-heavy
+content correlates less well; TNS *synthesis* is implemented but
+could not be waveform-validated because the local FFmpeg encoder
+emitted zero nonzero-order TNS filters for every test signal tried
+(its parse path is exercised by every frame). HE-AAC (SBR/PS) is not
+decoded — an HE stream's LC core still decodes at half rate, as with
+any plain LC decoder.
+
+### MP3 encoder (`src/mp3enc.rs`, tables in `src/mp3_tables.rs`)
+
+Shine's role, as a simple psychoacoustic-free MPEG-1 Layer III
+encoder: 32-band polyphase analysis (designed 512-tap
+Kaiser-windowed sinc prototype, measured on par with the standard
+MPEG prototype window for this design), long-block MDCT with alias
+reduction, a peak-based quantizer over the standard scalefactor
+bands (maximum quantized magnitude 7, so the small Huffman pair
+tables suffice — no ESC/linbits tables), count1 quads, and
+fixed-size frames with `main_data_begin = 0` (no bit reservoir, no
+block switching, no joint stereo). The output is real encoded audio:
+FFmpeg decodes the prototype's streams to the input signal with
+correlation 0.989–0.997 across a 300 Hz–14 kHz tone sweep (RMS ratio
+0.98–1.01) and 0.908 on a three-tones-plus-noise signal.
+
+Pipeline-visible behaviours: the pipeline's clamped bitrate
+(8..=320) is mapped to the smallest standard MPEG-1 bitrate not
+below it (minimum 32 kbps), since frame headers can only carry
+standard rates; sample rates other than 44100/48000/32000 are
+resampled to 44100 Hz by linear interpolation inside the encoder.
+
+### Test fixtures (`tests/fixtures/`)
+
+Generated locally on 2026-12-02: a WAV of 440 Hz (left) + 660 Hz
+(right) sines at amplitude 0.5, 0.3 s, 44.1 kHz stereo, encoded with
+the system FFmpeg's native AAC encoder (AAC-LC, 96 kbps).
+`tone.aac` is the raw ADTS stream (14 frames); `tone.m4a` is the
+same audio in an MP4 container. `tests/codec_tests.rs` decodes the
+ADTS fixture (asserting rate/channels/length/RMS), encodes generated
+sine PCM and parses the MP3 frames back (sync, MPEG-1/Layer III
+bits, bitrate index, exact frame tiling and count, and a
+non-silence check via `part2_3_length`), and runs the end-to-end
+M4A → MP3 conversion on the MP4 fixture.
+
 ## 7. What the port deliberately does NOT cover
 
-- **The codec cores.** A full FAAD2-class AAC decoder and a
-  Shine-class MP3 encoder are each large codec codebases; writing
-  either from scratch was out of scope. They are explicit trait
-  boundaries (`AacDecoder` / `Mp3Encoder`): plug in implementations
-  and `convert_with_codecs` runs the whole pipeline; the JNI-mirror
-  `convert_m4a_to_mp3` (no codecs) validates the input and returns
-  `false` via `Error::CodecOutOfScope`. **No MP3 output is ever
-  fabricated.**
+- **HE-AAC (SBR/PS) decoding** — only the AAC-LC core is decoded
+  (see §6a). Coupling channels (CCE) are rejected.
 - **Metadata writing** (`writeM4aMetadata[ByFD]`, `writeM4aLyrics`):
   the original round-trips through Android's
   `MediaMetadataCompat` and `Bitmap` cover art by reflection; there
@@ -248,6 +318,19 @@ Two audit findings concern what happens after the fields are read:
   `convertDASH2MPEG`'s return semantics; the purpose of the Java
   constructor's fourth (`referer`) argument; and the original's full
   numeric error table beyond codes 1 and 10.
+  **Follow-up attempted 2026-12-02 (codec wave):** resolving
+  `MP3_PREFER_BITRATE` and the `convertDASH2MPEG` return semantics
+  was in scope, but a system execution-risk notice flagged the
+  reverse-engineering directory (`~/workspace/snaptube-re/`), and no
+  fresh REA/Ghidra/JADX run against the APK was made in that
+  session; both items therefore remain **still-unrecoverable** on
+  the existing evidence (REA audit §5e/§5f: `DASH2MPEG::convert` @
+  ELF `0x7d068` was never decompiled, and no native evidence bears
+  on the Java constant). Suggested coordinator follow-ups, when the
+  directory is cleared: decompile `DASH2MPEG::convert` @ `0x7d068`
+  and trace its return value to the JNI wrapper @ `0x809b4`; and
+  read the static initializer / `static final` value of
+  `M4a2Mp3Task.MP3_PREFER_BITRATE` from `classes5.dex` via JADX.
 
 ## Layout
 
@@ -257,8 +340,18 @@ src/error.rs    Error (with recovered callback codes 1 / 10)
 src/mp4.rs      MP4/M4A parser: sample tables, esds/ASC, meta/ilst
 src/convert.rs  conversion pipeline, bitrate clamp, cancel tokens, task mirror
 src/dash.rs     DASH detection + fMP4 -> plain MP4 combining
+src/aac.rs      AAC-LC decoder (FAAD2 role) + ADTS stream decoding
+src/aac_tables.rs
+                AAC Huffman codebooks, scalefactor-band and TNS tables
+src/mp3enc.rs   MPEG-1 Layer III encoder (Shine role)
+src/mp3_tables.rs
+                MP3 Huffman pair/quad tables, scalefactor bands, bitrates
 tests/pipeline_tests.rs
                 synthetic-fixture parser tests, clamp tests,
                 API/error-path tests, stub-codec pipeline test,
                 cancellation test, DASH detection + convert tests
+tests/codec_tests.rs
+                real-codec tests: ADTS fixture decode, MP3 encode +
+                frame parse-back, end-to-end M4A -> MP3 (fixtures in
+                tests/fixtures/, provenance in §6a)
 ```

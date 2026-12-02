@@ -2,8 +2,8 @@
 name = "daemon-rs"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.74"
-description = "Pure-Rust, zero-dependency, safe API model of SnapTube's libdaemon_api20.so / libdaemon_api21.so (MarsDaemon-style keep-alive JNI): recovered parameter handling, plan builders and protocol constants for both variants. No fork/exec/kill is performed."
+rust-version = "1.89"
+description = "Pure-Rust, zero-dependency, safe port of SnapTube's libdaemon_api20.so / libdaemon_api21.so (MarsDaemon-style keep-alive JNI): recovered parameter handling, plan builders and protocol constants for both variants, plus a working api21-model daemon lifecycle (std File locks, indicator-file handshake, graceful stop) spawning a bundled daemon-helper binary. No signals are sent by default; force-kill is an explicit opt-in."
 license = "MIT OR Apache-2.0"
 keywords = ["daemon", "jni", "snaptube", "android"]
 categories = ["data-structures"]
@@ -11,6 +11,13 @@ categories = ["data-structures"]
 [lib]
 name = "daemon"
 path = "src/lib.rs"
+
+# Daemon-side helper spawned by the real lifecycle (start_daemon).
+# A proper bin target (not only an example) so integration tests can
+# locate it reliably via env!("CARGO_BIN_EXE_daemon-helper").
+[[bin]]
+name = "daemon-helper"
+path = "src/bin/daemon-helper.rs"
 
 [profile.release]
 opt-level = 3

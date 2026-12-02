@@ -8,6 +8,14 @@
 //! The library exports exactly **one** symbol, `JNI_OnLoad`, and registers
 //! exactly **one** Java native method:
 //!
+//! Per-opcode update (2026-12-02 follow-up audit): the flattened
+//! `meta()` body at ELF `0x3A28C` *was* recovered — see
+//! [`recovered`], which implements the evidence-backed opcodes
+//! (argument setters into native globals, the boot-id reader, and
+//! the cached-token getter) behind [`NativeBackend`]. Opcodes whose
+//! bodies depend on the Android runtime or on a still-unrecovered
+//! sub-parser remain documented-but-unimplemented in the README.
+//!
 //! ```text
 //! private static native Object com.pgl.ssdk.ces.a.meta(int code,
 //!                                                       android.content.Context ctx,
@@ -43,6 +51,7 @@ pub mod codes;
 pub mod config;
 pub mod endpoint;
 pub mod manager;
+pub mod recovered;
 
 use std::collections::BTreeMap;
 

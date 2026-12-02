@@ -187,6 +187,131 @@ fn encrypted_store_is_rejected() {
 }
 
 #[test]
+fn encrypted_store_round_trip() {
+    let dir = temp_dir("enc-roundtrip");
+    {
+        let mut kv = Mmkv::open_with_crypt_key(&dir, "vault", "s3cret-key").unwrap();
+        assert!(kv.is_encryption_enabled());
+        assert_eq!(kv.crypt_key(), Some("s3cret-key"));
+        kv.set_string("user", "turjaun").unwrap();
+        kv.set_i64("score", -42).unwrap();
+        kv.set_bool("dark", true).unwrap();
+        kv.set_bytes("raw", &[9u8, 8, 7, 0, 255]).unwrap();
+        kv.sync().unwrap();
+    }
+    // On disk: meta carries a non-zero IV at offset 12, and the data
+    // region is ciphertext (the plaintext key name must not appear).
+    let meta_raw = std::fs::read(dir.join("vault.crc")).unwrap();
+    assert!(meta_raw[12..28].iter().any(|&b| b != 0), "IV must be recorded");
+    let raw = std::fs::read(dir.join("vault")).unwrap();
+    assert!(
+        !raw.windows(4).any(|w| w == b"user".as_slice()),
+        "ciphertext must not contain plaintext keys"
+    );
+    // Without a key the store is still refused.
+    match Mmkv::open(&dir, "vault") {
+        Err(Error::EncryptedStore) => {}
+        other => panic!("expected EncryptedStore, got {other:?}"),
+    }
+    // With the same key everything reads back, and appends after
+    // reopen continue the same CFB stream correctly.
+    let mut kv = Mmkv::open_with_crypt_key(&dir, "vault", "s3cret-key").unwrap();
+    assert_eq!(kv.get_string("user", None).as_deref(), Some("turjaun"));
+    assert_eq!(kv.get_i64("score", 0), -42);
+    assert!(kv.get_bool("dark", false));
+    assert_eq!(kv.get_bytes("raw").unwrap(), vec![9u8, 8, 7, 0, 255]);
+    kv.set_string("later", "appended after reopen").unwrap();
+    drop(kv);
+    let kv = Mmkv::open_with_crypt_key(&dir, "vault", "s3cret-key").unwrap();
+    assert_eq!(
+        kv.get_string("later", None).as_deref(),
+        Some("appended after reopen")
+    );
+    assert_eq!(kv.count(), 5);
+    assert!(kv.check_crc());
+}
+
+#[test]
+fn encrypted_store_wrong_key_is_rejected() {
+    let dir = temp_dir("enc-wrongkey");
+    {
+        let mut kv = Mmkv::open_with_crypt_key(&dir, "vault", "right-key").unwrap();
+        for i in 0..8 {
+            kv.set_string(&format!("key{i}"), "a value long enough to parse-check")
+                .unwrap();
+        }
+    }
+    // The ciphertext CRC passes under any key; the guard is the
+    // strict plaintext replay, reported as WrongCryptKey.
+    match Mmkv::open_with_crypt_key(&dir, "vault", "wrong-key") {
+        Err(Error::WrongCryptKey) => {}
+        other => panic!("expected WrongCryptKey, got {other:?}"),
+    }
+}
+
+#[test]
+fn re_key_changes_key_and_can_remove_encryption() {
+    let dir = temp_dir("enc-rekey");
+    let mut kv = Mmkv::open_with_crypt_key(&dir, "vault", "first-key").unwrap();
+    kv.set_string("k", "v").unwrap();
+    assert!(kv.re_key(Some("second-key")).unwrap());
+    assert_eq!(kv.crypt_key(), Some("second-key"));
+    drop(kv);
+
+    match Mmkv::open_with_crypt_key(&dir, "vault", "first-key") {
+        Err(Error::WrongCryptKey) => {}
+        other => panic!("expected WrongCryptKey after reKey, got {other:?}"),
+    }
+    let mut kv = Mmkv::open_with_crypt_key(&dir, "vault", "second-key").unwrap();
+    assert_eq!(kv.get_string("k", None).as_deref(), Some("v"));
+
+    // Re-key to no key: back to plaintext, openable without a key.
+    assert!(kv.re_key(None).unwrap());
+    assert!(!kv.is_encryption_enabled());
+    drop(kv);
+    let kv = Mmkv::open(&dir, "vault").unwrap();
+    assert_eq!(kv.get_string("k", None).as_deref(), Some("v"));
+    let meta_raw = std::fs::read(dir.join("vault.crc")).unwrap();
+    assert!(meta_raw[12..28].iter().all(|&b| b == 0), "IV must be zeroed");
+}
+
+#[test]
+fn plaintext_store_adopts_encryption_when_opened_with_key() {
+    let dir = temp_dir("enc-adopt");
+    {
+        let mut kv = Mmkv::open(&dir, "s").unwrap();
+        kv.set_string("k", "plain").unwrap();
+    }
+    {
+        let kv = Mmkv::open_with_crypt_key(&dir, "s", "adopted-key").unwrap();
+        assert!(kv.is_encryption_enabled());
+        assert_eq!(kv.get_string("k", None).as_deref(), Some("plain"));
+    }
+    match Mmkv::open(&dir, "s") {
+        Err(Error::EncryptedStore) => {}
+        other => panic!("expected EncryptedStore after adoption, got {other:?}"),
+    }
+    let kv = Mmkv::open_with_crypt_key(&dir, "s", "adopted-key").unwrap();
+    assert_eq!(kv.get_string("k", None).as_deref(), Some("plain"));
+}
+
+#[test]
+fn plaintext_stores_unaffected_by_encryption_support() {
+    let dir = temp_dir("enc-plain");
+    let mut kv = Mmkv::open(&dir, "plain").unwrap();
+    assert!(!kv.is_encryption_enabled());
+    assert_eq!(kv.crypt_key(), None);
+    kv.set_bool("a", true).unwrap();
+    drop(kv);
+    // Byte-level plaintext format is unchanged (see byte_level_format):
+    // no IV is written for a plaintext store.
+    let meta_raw = std::fs::read(dir.join("plain.crc")).unwrap();
+    assert!(meta_raw[12..28].iter().all(|&b| b == 0));
+    let kv = Mmkv::open(&dir, "plain").unwrap();
+    assert!(kv.get_bool("a", false));
+}
+
+#[test]
 fn type_mismatch_is_reported() {
     let dir = temp_dir("mismatch");
     let mut kv = Mmkv::open(&dir, "s").unwrap();

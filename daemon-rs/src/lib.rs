@@ -26,6 +26,13 @@
 //! Reverse-engineering evidence (addresses, disassembly notes, the
 //! api20↔api21 diff) is in this crate's `README.md`.
 //!
+//! **Lifecycle addition.** On top of the pure model, this crate now
+//! also implements a *working* daemon lifecycle mirroring the api21
+//! design with safe `std` APIs only — see the "Real daemon lifecycle"
+//! section below ([`DaemonConfig`], [`start_daemon`],
+//! [`daemon_status`], [`stop_daemon`], [`run_daemon_loop`]). The
+//! model functions above remain pure and unchanged.
+//!
 //! `#![forbid(unsafe_code)]`, zero dependencies.
 
 #![forbid(unsafe_code)]
@@ -696,6 +703,492 @@ pub const OBSERVER_READY_BEFORE_MESSAGE: &str =
     "Watched >>>>OBSERVER<<<< has been ready before watching...";
 /// Log line emitted after the final own-lock failure.
 pub const LOCK_GIVE_UP_MESSAGE: &str = "Persistent lock myself failed and exit";
+
+// ---------------------------------------------------------------------------
+// Real daemon lifecycle (api21 model, safe std only)
+// ---------------------------------------------------------------------------
+//
+// This section turns the api21 design recovered above into working
+// code, using only safe `std` APIs:
+//
+// * **Single instance** — the daemon holds an exclusive advisory lock
+//   (`std::fs::File::try_lock`, stable since Rust 1.89) on a lock
+//   file for its whole lifetime, mirroring api21's `lock_file` /
+//   `flock(LOCK_EX)`. The lock is released automatically when the
+//   holding process exits, exactly like the native design.
+// * **Readiness handshake** — the daemon creates an *indicator file*
+//   once it is up, mirroring `notify_and_waitfor`'s own-indicator
+//   creation. The starter **polls** for that file with a timeout.
+//   Substitution: the native observer side uses inotify
+//   (`waitfor_self_observer`); polling is used here instead because
+//   `std` has no inotify binding and the crate is zero-dependency.
+//   The observable protocol (file appears ⇒ peer ready) is the same.
+// * **Status** — a daemon counts as running when the lock is held
+//   *and* the ready indicator exists. Process liveness is checked
+//   only for a child this process spawned (`Child::try_wait`);
+//   `std` offers no safe way to probe an arbitrary pid, and this
+//   crate does not read `/proc`.
+// * **Graceful stop** — the starter writes a *stop indicator file*;
+//   the daemon polls for it and exits by itself, removing its ready
+//   indicator. No signal is ever sent by default, preserving the
+//   recovered api21 posture (api21 has no `kill` import at all).
+//   [`DaemonHandle::terminate`] is the single, explicitly opt-in
+//   exception: it calls `Child::kill` on a child this process
+//   spawned, and only when the caller chooses it.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// File name (inside the work directory) of the single-instance lock.
+pub const LOCK_FILE_NAME: &str = "daemon.lock";
+/// File name of the readiness indicator the daemon creates when up.
+pub const READY_FILE_NAME: &str = "daemon.ready";
+/// File name of the stop indicator the daemon watches for.
+pub const STOP_FILE_NAME: &str = "daemon.stop";
+/// File name the daemon writes its pid into (informational only;
+/// liveness is never decided from this file alone).
+pub const PID_FILE_NAME: &str = "daemon.pid";
+/// Environment variable the starter sets for the helper process,
+/// carrying the work directory (the `--work-dir` argument is also
+/// passed; the helper accepts either).
+pub const WORK_DIR_ENV: &str = "DAEMON_RS_WORK_DIR";
+
+/// Configuration for one daemon instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonConfig {
+    /// Directory holding the lock / indicator / pid files. Created
+    /// on start if missing. Use one directory per daemon instance.
+    pub work_dir: PathBuf,
+    /// Helper executable to spawn (e.g. this crate's `daemon-helper`
+    /// binary). The starter appends `--work-dir <work_dir>` to the
+    /// arguments and sets [`WORK_DIR_ENV`]; a custom command must
+    /// accept one of those — the bundled helper accepts both.
+    pub command: PathBuf,
+    /// Extra arguments passed to `command`, before `--work-dir`.
+    pub args: Vec<String>,
+    /// How long [`start_daemon`] waits for the ready indicator.
+    pub ready_timeout: Duration,
+    /// How long a stop request waits for the daemon to exit.
+    pub stop_timeout: Duration,
+    /// Poll interval for indicator files and child liveness.
+    pub poll_interval: Duration,
+}
+
+impl DaemonConfig {
+    /// Config with conservative defaults: 10 s ready timeout, 10 s
+    /// stop timeout, 25 ms poll interval, no extra arguments.
+    pub fn new(work_dir: PathBuf, command: PathBuf) -> Self {
+        DaemonConfig {
+            work_dir,
+            command,
+            args: Vec::new(),
+            ready_timeout: Duration::from_secs(10),
+            stop_timeout: Duration::from_secs(10),
+            poll_interval: Duration::from_millis(25),
+        }
+    }
+
+    /// Replace the extra helper arguments.
+    pub fn with_args(mut self, args: Vec<String>) -> Self {
+        self.args = args;
+        self
+    }
+
+    /// Replace the ready/stop timeouts.
+    pub fn with_timeouts(mut self, ready: Duration, stop: Duration) -> Self {
+        self.ready_timeout = ready;
+        self.stop_timeout = stop;
+        self
+    }
+
+    /// Path of the single-instance lock file.
+    pub fn lock_path(&self) -> PathBuf {
+        self.work_dir.join(LOCK_FILE_NAME)
+    }
+
+    /// Path of the readiness indicator file.
+    pub fn ready_path(&self) -> PathBuf {
+        self.work_dir.join(READY_FILE_NAME)
+    }
+
+    /// Path of the stop indicator file.
+    pub fn stop_path(&self) -> PathBuf {
+        self.work_dir.join(STOP_FILE_NAME)
+    }
+
+    /// Path of the informational pid file.
+    pub fn pid_path(&self) -> PathBuf {
+        self.work_dir.join(PID_FILE_NAME)
+    }
+}
+
+/// Observed state of a daemon instance, from the lock + indicator
+/// files (plus, where a [`DaemonHandle`] is involved, child liveness).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonStatus {
+    /// Lock held and ready indicator present: the daemon is up.
+    Running,
+    /// Lock held but no ready indicator yet: daemon is starting.
+    Starting,
+    /// Ready indicator present but the lock is free: leftover files
+    /// from a daemon that died without cleaning up.
+    Stale,
+    /// Neither lock held nor indicator present.
+    Stopped,
+}
+
+/// Errors of the real lifecycle functions.
+#[derive(Debug)]
+pub enum LifecycleError {
+    /// A daemon already holds the lock for this work directory;
+    /// single-instance enforcement refused the operation.
+    AlreadyRunning {
+        /// Lock file that is already held.
+        lock_path: PathBuf,
+    },
+    /// The spawned helper exited before creating its ready indicator.
+    ExitedEarly {
+        /// Command that was spawned.
+        command: PathBuf,
+    },
+    /// A wait (ready handshake or graceful stop) exceeded its timeout.
+    Timeout {
+        /// What was being waited for.
+        waiting_for: &'static str,
+        /// The timeout that elapsed.
+        timeout: Duration,
+    },
+    /// Underlying I/O failure (spawn, file creation, …).
+    Io(io::Error),
+}
+
+impl fmt::Display for LifecycleError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LifecycleError::AlreadyRunning { lock_path } => write!(
+                f,
+                "daemon already running (lock file held): {}",
+                lock_path.display()
+            ),
+            LifecycleError::ExitedEarly { command } => write!(
+                f,
+                "daemon helper exited before signalling readiness: {}",
+                command.display()
+            ),
+            LifecycleError::Timeout {
+                waiting_for,
+                timeout,
+            } => write!(f, "timed out after {:?} waiting for {}", timeout, waiting_for),
+            LifecycleError::Io(err) => write!(f, "daemon lifecycle I/O error: {}", err),
+        }
+    }
+}
+
+impl std::error::Error for LifecycleError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LifecycleError::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for LifecycleError {
+    fn from(err: io::Error) -> Self {
+        LifecycleError::Io(err)
+    }
+}
+
+fn remove_if_exists(path: &Path) -> Result<(), LifecycleError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(LifecycleError::Io(err)),
+    }
+}
+
+/// Is the lock at `lock_path` currently held by some process?
+/// Probes with a non-blocking try-lock and releases it immediately
+/// when it was free, so probing never disturbs a running daemon
+/// (and never blocks).
+fn lock_is_held(lock_path: &Path) -> Result<bool, LifecycleError> {
+    if !lock_path.exists() {
+        return Ok(false);
+    }
+    let file = match OpenOptions::new().read(true).write(true).open(lock_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(LifecycleError::Io(err)),
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(err)) => Err(LifecycleError::Io(err)),
+    }
+}
+
+/// Poll `condition` every `interval` until it returns `true` or
+/// `timeout` elapses. Returns whether the condition was met. This is
+/// the polling substitution for the native inotify wait.
+fn wait_until(
+    timeout: Duration,
+    interval: Duration,
+    mut condition: impl FnMut() -> Result<bool, LifecycleError>,
+) -> Result<bool, LifecycleError> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if condition()? {
+            return Ok(true);
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(interval.min(deadline - now));
+    }
+}
+
+/// Current status of the daemon described by `config`, judged from
+/// the lock and indicator files only (no child handle needed, so
+/// this also works for a daemon started by another process).
+pub fn daemon_status(config: &DaemonConfig) -> Result<DaemonStatus, LifecycleError> {
+    let held = lock_is_held(&config.lock_path())?;
+    let ready = config.ready_path().exists();
+    Ok(match (held, ready) {
+        (true, true) => DaemonStatus::Running,
+        (true, false) => DaemonStatus::Starting,
+        (false, true) => DaemonStatus::Stale,
+        (false, false) => DaemonStatus::Stopped,
+    })
+}
+
+/// Start the daemon: enforce single instance, spawn the helper via
+/// `std::process::Command`, and wait (polling) for its ready
+/// indicator. On success the returned [`DaemonHandle`] owns the
+/// child process handle.
+///
+/// Refuses with [`LifecycleError::AlreadyRunning`] when the lock is
+/// already held. Stale indicator/stop files from a previous, dead
+/// daemon are removed before spawning.
+pub fn start_daemon(config: &DaemonConfig) -> Result<DaemonHandle, LifecycleError> {
+    if config.command.as_os_str().is_empty() {
+        return Err(LifecycleError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "daemon command must not be empty",
+        )));
+    }
+    std::fs::create_dir_all(&config.work_dir)?;
+    if lock_is_held(&config.lock_path())? {
+        return Err(LifecycleError::AlreadyRunning {
+            lock_path: config.lock_path(),
+        });
+    }
+    // Clear leftovers of a previous (dead) daemon so the handshake
+    // below can only be satisfied by the process we are about to spawn.
+    remove_if_exists(&config.ready_path())?;
+    remove_if_exists(&config.stop_path())?;
+    remove_if_exists(&config.pid_path())?;
+
+    let mut child = Command::new(&config.command)
+        .args(&config.args)
+        .arg("--work-dir")
+        .arg(&config.work_dir)
+        .env(WORK_DIR_ENV, &config.work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+
+    let ready_path = config.ready_path();
+    let lock_path = config.lock_path();
+    let met = wait_until(config.ready_timeout, config.poll_interval, || {
+        if child.try_wait()?.is_some() {
+            return Err(LifecycleError::ExitedEarly {
+                command: config.command.clone(),
+            });
+        }
+        Ok(ready_path.exists() && lock_is_held(&lock_path)?)
+    });
+    match met {
+        Ok(true) => Ok(DaemonHandle {
+            config: config.clone(),
+            child,
+        }),
+        Ok(false) => {
+            // Ask the (presumably stuck) helper to exit by itself;
+            // never kill it from here.
+            let _ = File::create(config.stop_path());
+            Err(LifecycleError::Timeout {
+                waiting_for: "daemon ready indicator",
+                timeout: config.ready_timeout,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Request a graceful stop of a daemon started by any process:
+/// write the stop indicator and poll until the daemon has exited
+/// (lock released and ready indicator removed). Idempotent —
+/// stopping an already-stopped daemon succeeds.
+pub fn stop_daemon(config: &DaemonConfig) -> Result<(), LifecycleError> {
+    if daemon_status(config)? == DaemonStatus::Stopped {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&config.work_dir)?;
+    File::create(config.stop_path())?;
+    let stopped = wait_until(config.stop_timeout, config.poll_interval, || {
+        Ok(daemon_status(config)? == DaemonStatus::Stopped)
+    })?;
+    if stopped {
+        Ok(())
+    } else {
+        Err(LifecycleError::Timeout {
+            waiting_for: "daemon to stop",
+            timeout: config.stop_timeout,
+        })
+    }
+}
+
+/// Handle to a daemon spawned by [`start_daemon`]. Dropping the
+/// handle does **not** stop the daemon (mirroring the native design,
+/// where the daemon outlives its starter); use [`DaemonHandle::stop`]
+/// or [`stop_daemon`] for a graceful shutdown.
+#[derive(Debug)]
+pub struct DaemonHandle {
+    config: DaemonConfig,
+    child: Child,
+}
+
+impl DaemonHandle {
+    /// The configuration this daemon was started with.
+    pub fn config(&self) -> &DaemonConfig {
+        &self.config
+    }
+
+    /// Operating-system pid of the spawned helper process.
+    pub fn child_id(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Status combining child liveness with the lock/indicator
+    /// protocol: a child that has exited reports
+    /// [`DaemonStatus::Stopped`] regardless of leftover files.
+    pub fn status(&mut self) -> Result<DaemonStatus, LifecycleError> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(DaemonStatus::Stopped);
+        }
+        daemon_status(&self.config)
+    }
+
+    /// Whether the daemon is currently up (child alive, lock held,
+    /// ready indicator present).
+    pub fn is_running(&mut self) -> Result<bool, LifecycleError> {
+        Ok(self.status()? == DaemonStatus::Running)
+    }
+
+    /// Graceful stop: write the stop indicator the daemon watches
+    /// for, then poll until the child exits on its own. Sends no
+    /// signal. On timeout the error is returned and the daemon is
+    /// left running (the caller may retry, or explicitly opt in to
+    /// [`DaemonHandle::terminate`]).
+    pub fn stop(&mut self) -> Result<(), LifecycleError> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        File::create(self.config.stop_path())?;
+        let timeout = self.config.stop_timeout;
+        let interval = self.config.poll_interval;
+        let exited = wait_until(timeout, interval, || {
+            Ok(self.child.try_wait()?.is_some())
+        })?;
+        if exited {
+            Ok(())
+        } else {
+            Err(LifecycleError::Timeout {
+                waiting_for: "daemon child to exit after stop indicator",
+                timeout,
+            })
+        }
+    }
+
+    /// **Opt-in force termination.** Kills the spawned child via
+    /// `Child::kill` and waits for it to be reaped. This is the only
+    /// place in the lifecycle that forces a process to die; it is
+    /// *not* part of the normal stop path and exists only for
+    /// callers that explicitly choose it (e.g. after a graceful
+    /// [`DaemonHandle::stop`] timed out). The api21 design this
+    /// mirrors sends no signals at all.
+    pub fn terminate(&mut self) -> Result<(), LifecycleError> {
+        if self.child.try_wait()?.is_some() {
+            return Ok(());
+        }
+        self.child.kill()?;
+        self.child.wait()?;
+        Ok(())
+    }
+}
+
+/// Daemon side of the lifecycle — the body of the bundled
+/// `daemon-helper` binary, exposed so custom helpers can reuse it:
+///
+/// 1. create the work directory and take the single-instance lock
+///    (non-blocking; [`LifecycleError::AlreadyRunning`] if held);
+/// 2. clear any stale stop indicator, write the pid file, then
+///    create the ready indicator (the readiness handshake);
+/// 3. poll for the stop indicator and exit cleanly when it appears,
+///    removing the ready/pid/stop files. The lock is held for the
+///    whole loop and released when this function returns / the
+///    process exits.
+pub fn run_daemon_loop(
+    work_dir: &Path,
+    poll_interval: Duration,
+) -> Result<(), LifecycleError> {
+    std::fs::create_dir_all(work_dir)?;
+    let lock_path = work_dir.join(LOCK_FILE_NAME);
+    let ready_path = work_dir.join(READY_FILE_NAME);
+    let stop_path = work_dir.join(STOP_FILE_NAME);
+    let pid_path = work_dir.join(PID_FILE_NAME);
+
+    let lock_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            return Err(LifecycleError::AlreadyRunning { lock_path });
+        }
+        Err(TryLockError::Error(err)) => return Err(LifecycleError::Io(err)),
+    }
+
+    // Clear a stop request left over from a previous incarnation
+    // *before* signalling readiness, so any stop file seen after the
+    // ready indicator exists is a live request for this run.
+    remove_if_exists(&stop_path)?;
+    std::fs::write(&pid_path, std::process::id().to_string())?;
+    File::create(&ready_path)?;
+
+    while !stop_path.exists() {
+        std::thread::sleep(poll_interval);
+    }
+
+    // Graceful self-exit: remove our indicators, then release the
+    // lock simply by dropping the file (process exit would too).
+    let _ = std::fs::remove_file(&ready_path);
+    let _ = std::fs::remove_file(&pid_path);
+    let _ = std::fs::remove_file(&stop_path);
+    let _ = lock_file.unlock();
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

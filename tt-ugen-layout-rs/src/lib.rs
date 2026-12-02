@@ -22,17 +22,20 @@
 //!   justify-content distribution, align-items/align-self (incl. stretch),
 //!   gap, percent/point/auto dimensions, min/max clamping, aspect ratio,
 //!   box sizing, margins/padding/border, relative offsets and absolute
-//!   positioning by insets.
+//!   positioning by insets, flex-wrap line breaking with
+//!   align-content distribution, baseline alignment, and measure /
+//!   baseline callbacks on leaf nodes.
 //!
 //! Attributes the binary evidences but this port does **not** implement
-//! (flex-wrap line breaking, baseline alignment, measure/baseline
-//! callbacks, pixel-grid rounding, errata/experimental flags, …) are
-//! listed explicitly in `README.md`. Nothing is implemented without
-//! evidence in the binary.
+//! (pixel-grid rounding, errata/experimental flags, …) are listed
+//! explicitly in `README.md`. Nothing is implemented without evidence
+//! in the binary.
 //!
 //! Verification status: **UNVERIFIED — awaiting CI.** Tests are written
 //! under `tests/` but, per project rule, are executed by GitHub Actions,
 //! not locally.
+
+use std::rc::Rc;
 
 // ---------------------------------------------------------------------------
 // Values
@@ -99,6 +102,145 @@ impl Value {
             Value::Percent(p) => basis.map(|b| b * p / 100.0),
             Value::Undefined | Value::Auto => None,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Measure / baseline callbacks (YGNodeSetMeasureFunc / YGNodeSetBaselineFunc)
+// ---------------------------------------------------------------------------
+
+/// The constraint a measure callback receives for one axis. Mirrors the
+/// binary's `YGMeasureMode` table: `undefined`=0, `exactly`=1,
+/// `at-most`=2. The accompanying size is `f32::NAN` for
+/// [`MeasureMode::Undefined`] (the `YGUndefined` convention).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MeasureMode {
+    Undefined,
+    Exactly,
+    AtMost,
+}
+
+impl MeasureMode {
+    pub fn yoga_ordinal(self) -> u32 {
+        match self {
+            MeasureMode::Undefined => 0,
+            MeasureMode::Exactly => 1,
+            MeasureMode::AtMost => 2,
+        }
+    }
+    pub fn yoga_name(self) -> &'static str {
+        match self {
+            MeasureMode::Undefined => "undefined",
+            MeasureMode::Exactly => "exactly",
+            MeasureMode::AtMost => "at-most",
+        }
+    }
+}
+
+/// The size a measure callback returns: the leaf's *content-box* size
+/// in points (the node's own padding and border are added by the
+/// engine, exactly as for [`Node::intrinsic`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeasureSize {
+    pub width: f32,
+    pub height: f32,
+}
+
+impl MeasureSize {
+    pub fn new(width: f32, height: f32) -> MeasureSize {
+        MeasureSize { width, height }
+    }
+}
+
+/// A leaf measurement callback, mirroring `YGMeasureFunc` /
+/// `YGNodeSetMeasureFunc` (evidenced by the assertion strings and the
+/// Java `YogaNodeJNIBase.measure` callback in `README.md`).
+///
+/// The closure receives `(width_mode, width, height_mode, height)` and
+/// returns the leaf's content-box size. The engine then enforces the
+/// modes on the returned size: an `Exactly` axis takes the offered
+/// size, an `AtMost` axis clamps the returned size to the offer, and
+/// an `Undefined` axis takes the returned size as-is. Non-finite or
+/// negative returned components are treated as 0.
+///
+/// This is a thin wrapper around an `Rc` closure so that [`Node`]
+/// stays `Clone`; two `MeasureFunc`s compare equal only when they are
+/// the same closure allocation.
+pub struct MeasureFunc {
+    inner: Rc<dyn Fn(MeasureMode, f32, MeasureMode, f32) -> MeasureSize>,
+}
+
+impl MeasureFunc {
+    pub fn new<F>(f: F) -> MeasureFunc
+    where
+        F: Fn(MeasureMode, f32, MeasureMode, f32) -> MeasureSize + 'static,
+    {
+        MeasureFunc { inner: Rc::new(f) }
+    }
+
+    /// Invoke the callback.
+    pub fn call(&self, width_mode: MeasureMode, width: f32, height_mode: MeasureMode, height: f32) -> MeasureSize {
+        (self.inner)(width_mode, width, height_mode, height)
+    }
+}
+
+impl Clone for MeasureFunc {
+    fn clone(&self) -> MeasureFunc {
+        MeasureFunc { inner: Rc::clone(&self.inner) }
+    }
+}
+
+impl std::fmt::Debug for MeasureFunc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MeasureFunc(..)")
+    }
+}
+
+impl PartialEq for MeasureFunc {
+    fn eq(&self, other: &MeasureFunc) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+/// A baseline callback, mirroring `YGNodeSetBaselineFunc` / the Java
+/// `YogaNodeJNIBase.baseline` callback. The closure receives the
+/// node's laid-out `(width, height)` and returns the distance from
+/// the node's top border edge to its baseline, in points.
+///
+/// Same `Clone` / equality semantics as [`MeasureFunc`].
+pub struct BaselineFunc {
+    inner: Rc<dyn Fn(f32, f32) -> f32>,
+}
+
+impl BaselineFunc {
+    pub fn new<F>(f: F) -> BaselineFunc
+    where
+        F: Fn(f32, f32) -> f32 + 'static,
+    {
+        BaselineFunc { inner: Rc::new(f) }
+    }
+
+    /// Invoke the callback for a node of the given border-box size.
+    pub fn call(&self, width: f32, height: f32) -> f32 {
+        (self.inner)(width, height)
+    }
+}
+
+impl Clone for BaselineFunc {
+    fn clone(&self) -> BaselineFunc {
+        BaselineFunc { inner: Rc::clone(&self.inner) }
+    }
+}
+
+impl std::fmt::Debug for BaselineFunc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BaselineFunc(..)")
+    }
+}
+
+impl PartialEq for BaselineFunc {
+    fn eq(&self, other: &BaselineFunc) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
     }
 }
 
@@ -254,9 +396,11 @@ impl Align {
 /// Flex line wrapping. `YGWrapToString` @0x3d4e0:
 /// `no-wrap`=0, `wrap`=1, `wrap-reverse`=2.
 ///
-/// Only `NoWrap` layout is implemented in this port; `Wrap` and
-/// `WrapReverse` are accepted as style values but laid out as `NoWrap`
-/// (see the not-implemented list in `README.md`).
+/// All three values are implemented: `Wrap` breaks children into
+/// multiple flex lines stacked from the cross-start side, and
+/// `WrapReverse` stacks the lines from the cross-end side instead
+/// (each item's cross position is mirrored within the container's
+/// content box).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wrap {
     NoWrap,
@@ -695,11 +839,22 @@ impl Layout {
 pub struct Node {
     pub style: Style,
     pub children: Vec<Node>,
-    /// Intrinsic (measured) size of a leaf, e.g. a text/image extent.
-    /// This is the data a measure callback (`YGNodeSetMeasureFunc`,
-    /// evidenced @0x3ffec) would return for the leaf; the callback
-    /// mechanism itself is not part of this port.
+    /// Intrinsic (measured) size of a leaf, e.g. a text/image extent:
+    /// a static stand-in for a measure callback's return value. When a
+    /// [`Node::measure_func`] is set it takes precedence over this.
     pub intrinsic: Option<(f32, f32)>,
+    /// Measure callback for a leaf (`YGNodeSetMeasureFunc` mirror).
+    /// Used only when the node has no in-flow children — as in the
+    /// original, a node with a measure function is a leaf.
+    pub measure_func: Option<MeasureFunc>,
+    /// Explicit baseline of this node: the distance from its top
+    /// border edge to its baseline, in points. Used by a parent's
+    /// `align-items: baseline` (row containers). A
+    /// [`Node::baseline_func`], when set, takes precedence.
+    pub baseline: Option<f32>,
+    /// Baseline callback (`YGNodeSetBaselineFunc` mirror): computes
+    /// this node's baseline from its laid-out size.
+    pub baseline_func: Option<BaselineFunc>,
     /// Filled in by [`calculate_layout`].
     pub layout: Layout,
 }
@@ -710,7 +865,15 @@ impl Node {
     }
 
     pub fn with_style(style: Style) -> Node {
-        Node { style, children: Vec::new(), intrinsic: None, layout: Layout::default() }
+        Node {
+            style,
+            children: Vec::new(),
+            intrinsic: None,
+            measure_func: None,
+            baseline: None,
+            baseline_func: None,
+            layout: Layout::default(),
+        }
     }
 
     /// A leaf with a fixed intrinsic size (a "measured" leaf).
@@ -719,8 +882,55 @@ impl Node {
             style: Style::default(),
             children: Vec::new(),
             intrinsic: Some((width, height)),
+            measure_func: None,
+            baseline: None,
+            baseline_func: None,
             layout: Layout::default(),
         }
+    }
+
+    /// A leaf whose size comes from a measure callback
+    /// (`YGNodeSetMeasureFunc` mirror). See [`MeasureFunc`].
+    pub fn measured<F>(f: F) -> Node
+    where
+        F: Fn(MeasureMode, f32, MeasureMode, f32) -> MeasureSize + 'static,
+    {
+        let mut node = Node::new();
+        node.set_measure_func(f);
+        node
+    }
+
+    /// Set this node's measure callback (`YGNodeSetMeasureFunc`).
+    pub fn set_measure_func<F>(&mut self, f: F)
+    where
+        F: Fn(MeasureMode, f32, MeasureMode, f32) -> MeasureSize + 'static,
+    {
+        self.measure_func = Some(MeasureFunc::new(f));
+    }
+
+    /// Set this node's baseline callback (`YGNodeSetBaselineFunc`).
+    pub fn set_baseline_func<F>(&mut self, f: F)
+    where
+        F: Fn(f32, f32) -> f32 + 'static,
+    {
+        self.baseline_func = Some(BaselineFunc::new(f));
+    }
+
+    /// This node's baseline for a laid-out border-box size of
+    /// `width` × `height`: the baseline callback if set, else the
+    /// explicit [`Node::baseline`], else the bottom edge (`height`) —
+    /// the original's fallback for a node with no baseline of its own.
+    pub fn baseline_for(&self, width: f32, height: f32) -> f32 {
+        if let Some(bf) = &self.baseline_func {
+            let b = bf.call(width, height);
+            if b.is_finite() {
+                return b.max(0.0);
+            }
+        }
+        if let Some(b) = self.baseline {
+            return b;
+        }
+        height
     }
 
     /// A leaf with an explicit point size in its style.
@@ -777,6 +987,118 @@ fn to_border_box(style: &Style, resolved: f32, axis_extras: f32) -> f32 {
     }
 }
 
+/// Per-child facts collected while measuring a container, in
+/// main/cross-axis terms (sizes are border-box; `main_box` /
+/// `cross_box` include both margins on that axis).
+struct ChildMeasure {
+    main_box: f32,
+    cross_box: f32,
+    cross: f32,
+    cross_start_margin: f32,
+    cross_end_margin: f32,
+    baseline: f32,
+    baseline_aligned: bool,
+}
+
+/// Break item indices into flex lines. `main_boxes` are the items'
+/// margin-box main sizes in order; an item starts a new line when it
+/// (plus the inter-item gap) would exceed `content_main` and the
+/// current line is non-empty. An item wider than the container stays
+/// alone on its line and overflows, as in CSS flexbox.
+fn break_lines(main_boxes: &[f32], content_main: f32, gap_main: f32) -> Vec<Vec<usize>> {
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cur_main = 0.0f32;
+    for (i, &mb) in main_boxes.iter().enumerate() {
+        let add = if cur.is_empty() { mb } else { mb + gap_main };
+        if !cur.is_empty() && cur_main + add > content_main {
+            lines.push(cur);
+            cur = Vec::new();
+            cur_main = mb;
+            cur.push(i);
+        } else {
+            cur_main += add;
+            cur.push(i);
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// The cross size of one flex line and the line's baseline offset
+/// (distance from the line's cross-start margin edge to the shared
+/// baseline; 0 when no item in the line is baseline-aligned). The
+/// cross size is the largest margin-box cross size, raised when
+/// baseline-aligned items need more room above or below the baseline
+/// than the tallest item alone would.
+fn line_cross_and_baseline(items: &[ChildMeasure], line: &[usize]) -> (f32, f32) {
+    let mut cross = 0.0f32;
+    let mut baseline = 0.0f32;
+    let mut below = 0.0f32;
+    let mut any_baseline = false;
+    for &i in line {
+        let it = &items[i];
+        cross = cross.max(it.cross_box);
+        if it.baseline_aligned {
+            any_baseline = true;
+            baseline = baseline.max(it.cross_start_margin + it.baseline);
+            below = below.max(it.cross - it.baseline + it.cross_end_margin);
+        }
+    }
+    if any_baseline {
+        cross = cross.max(baseline + below);
+        (cross, baseline)
+    } else {
+        (cross, 0.0)
+    }
+}
+
+/// The measure-mode constraint for one axis of a leaf: `Exactly` when
+/// the style fixes the dimension, `AtMost` when the parent offers a
+/// definite size, otherwise `Undefined` (offered size NaN).
+fn axis_mode(explicit: Option<f32>, avail: Option<f32>, extra: f32) -> (MeasureMode, f32) {
+    match explicit {
+        Some(v) => (MeasureMode::Exactly, (v - extra).max(0.0)),
+        None => match avail {
+            Some(a) => (MeasureMode::AtMost, (a - extra).max(0.0)),
+            None => (MeasureMode::Undefined, f32::NAN),
+        },
+    }
+}
+
+/// Enforce a measure mode on a callback's returned size.
+fn apply_measure_mode(returned: f32, mode: MeasureMode, offered: f32) -> f32 {
+    let r = if returned.is_finite() { returned.max(0.0) } else { 0.0 };
+    match mode {
+        MeasureMode::Exactly => offered,
+        MeasureMode::AtMost => r.min(offered),
+        MeasureMode::Undefined => r,
+    }
+}
+
+/// A leaf's content-box size: from its measure callback when set
+/// (with the measure modes enforced), else its static intrinsic size.
+fn leaf_content_size(
+    node: &Node,
+    w: Option<f32>,
+    h: Option<f32>,
+    avail_w: Option<f32>,
+    avail_h: Option<f32>,
+    extra_w: f32,
+    extra_h: f32,
+) -> (f32, f32) {
+    if let Some(mf) = &node.measure_func {
+        let (wm, wv) = axis_mode(w, avail_w, extra_w);
+        let (hm, hv) = axis_mode(h, avail_h, extra_h);
+        let s = mf.call(wm, wv, hm, hv);
+        (apply_measure_mode(s.width, wm, wv), apply_measure_mode(s.height, hm, hv))
+    } else {
+        node.intrinsic.unwrap_or((0.0, 0.0))
+    }
+}
+
 /// Measure a node's natural border-box size.
 ///
 /// `avail_w` / `avail_h` are the parent's content-box dimensions when
@@ -823,7 +1145,13 @@ fn measure(node: &Node, avail_w: Option<f32>, avail_h: Option<f32>, parent_dir: 
         } else {
             st.row_gap.resolve(content_h.or(avail_h)).unwrap_or(0.0)
         };
+        let gap_cross = if row {
+            st.row_gap.resolve(content_h.or(avail_h)).unwrap_or(0.0)
+        } else {
+            st.column_gap.resolve(content_w.or(avail_w)).unwrap_or(0.0)
+        };
         let mut count = 0usize;
+        let mut items: Vec<ChildMeasure> = Vec::new();
         for child in &node.children {
             if !child.in_flow() {
                 continue;
@@ -846,23 +1174,74 @@ fn measure(node: &Node, avail_w: Option<f32>, avail_h: Option<f32>, parent_dir: 
             } else {
                 (ch, cw, cm.vertical(), cm.horizontal())
             };
+            let (cross_start_margin, cross_end_margin) = if row {
+                (cm.top, cm.bottom)
+            } else {
+                (cm.left, cm.right)
+            };
+            let effective_align = if child.style.align_self == Align::Auto {
+                st.align_items
+            } else {
+                child.style.align_self
+            };
+            items.push(ChildMeasure {
+                main_box: main + m_main,
+                cross_box: cross + m_cross,
+                cross,
+                cross_start_margin,
+                cross_end_margin,
+                baseline: child.baseline_for(cw, ch),
+                baseline_aligned: row && effective_align == Align::Baseline,
+            });
             agg_main += main + m_main;
             agg_cross = agg_cross.max(cross + m_cross);
         }
         if count > 1 {
             agg_main += gap_main * (count as f32 - 1.0);
         }
+        // Multi-line (wrap) aggregation: when the container's main
+        // size is definite, the content cross size is the sum of the
+        // line cross sizes plus the cross gaps between lines, and a
+        // baseline-aligned line is as tall as its baseline demands.
+        let main_definite = if row { content_w } else { content_h };
+        if seen && st.flex_wrap != Wrap::NoWrap {
+            if let Some(md) = main_definite {
+                let main_boxes: Vec<f32> = items.iter().map(|it| it.main_box).collect();
+                let lines = break_lines(&main_boxes, md, gap_main);
+                if lines.len() > 1 {
+                    let mut total_cross = gap_cross * (lines.len() as f32 - 1.0);
+                    for line in &lines {
+                        total_cross += line_cross_and_baseline(&items, line).0;
+                    }
+                    agg_cross = total_cross;
+                } else if let Some(line) = lines.first() {
+                    agg_cross = line_cross_and_baseline(&items, line).0;
+                }
+            } else {
+                // No definite main size: nothing wraps, one line.
+                let all: Vec<usize> = (0..items.len()).collect();
+                agg_cross = agg_cross.max(line_cross_and_baseline(&items, &all).0);
+            }
+        } else if seen {
+            let all: Vec<usize> = (0..items.len()).collect();
+            agg_cross = agg_cross.max(line_cross_and_baseline(&items, &all).0);
+        }
         let (content_agg_w, content_agg_h) = if row {
             (agg_main, agg_cross)
         } else {
             (agg_cross, agg_main)
         };
+        let leaf_content = if seen {
+            None
+        } else {
+            Some(leaf_content_size(node, w, h, avail_w, avail_h, extra_w, extra_h))
+        };
         if w.is_none() {
-            let base = if seen { content_agg_w } else { node.intrinsic.map(|i| i.0).unwrap_or(0.0) };
+            let base = if seen { content_agg_w } else { leaf_content.unwrap_or((0.0, 0.0)).0 };
             w = Some(base + extra_w);
         }
         if h.is_none() {
-            let base = if seen { content_agg_h } else { node.intrinsic.map(|i| i.1).unwrap_or(0.0) };
+            let base = if seen { content_agg_h } else { leaf_content.unwrap_or((0.0, 0.0)).1 };
             h = Some(base + extra_h);
         }
         // Aspect ratio may still apply after content sizing.
@@ -940,130 +1319,255 @@ fn layout_children(node: &mut Node, parent_content_w: Option<f32>, parent_dir: D
 
     let n = plans.len();
     if n > 0 {
-        let gaps_total = if n > 1 { gap_main * (n as f32 - 1.0) } else { 0.0 };
-        let used: f32 = plans
-            .iter()
-            .map(|p| {
-                p.main
-                    + if row { p.margin.horizontal() } else { p.margin.vertical() }
-            })
-            .sum();
-        let free = content_main - used - gaps_total;
-        if free > 0.0 {
-            let total_grow: f32 = plans.iter().map(|p| node.children[p.index].style.flex_grow.max(0.0)).sum();
-            if total_grow > 0.0 {
-                for p in plans.iter_mut() {
-                    let g = node.children[p.index].style.flex_grow.max(0.0);
-                    p.main += free * g / total_grow;
-                }
-            }
-        } else if free < 0.0 {
-            let denom: f32 = plans
-                .iter()
-                .map(|p| node.children[p.index].style.flex_shrink.max(0.0) * p.base_main)
-                .sum();
-            if denom > 0.0 {
-                for p in plans.iter_mut() {
-                    let s = node.children[p.index].style.flex_shrink.max(0.0) * p.base_main;
-                    p.main = (p.main + free * s / denom).max(0.0);
-                }
-            }
-        }
-        // Clamp each child's main size to its min/max on that axis.
-        for p in plans.iter_mut() {
-            let cs = &node.children[p.index].style;
-            let (mn, mx) = if row {
-                (cs.min_width.resolve(Some(content_w)), cs.max_width.resolve(Some(content_w)))
-            } else {
-                (cs.min_height.resolve(Some(content_h)), cs.max_height.resolve(Some(content_h)))
-            };
-            p.main = clamp(p.main, mn, mx);
-        }
+        let gap_cross = if row {
+            st.row_gap.resolve(Some(content_h)).unwrap_or(0.0)
+        } else {
+            st.column_gap.resolve(Some(content_w)).unwrap_or(0.0)
+        };
+        let wrap_reverse = st.flex_wrap == Wrap::WrapReverse;
 
-        // Justify: leftover after final sizes.
-        let final_used: f32 = plans
+        // ---- flex lines ---------------------------------------------------
+        // NoWrap keeps every item on one line; Wrap / WrapReverse break
+        // lines against the container's content main size.
+        let main_boxes: Vec<f32> = plans
             .iter()
             .map(|p| p.main + if row { p.margin.horizontal() } else { p.margin.vertical() })
-            .sum();
-        let leftover = (content_main - final_used - gaps_total).max(0.0);
-        let (lead, between) = match st.justify_content {
-            Justify::FlexStart => (0.0, 0.0),
-            Justify::Center => (leftover / 2.0, 0.0),
-            Justify::FlexEnd => (leftover, 0.0),
-            Justify::SpaceBetween => {
-                if n > 1 {
-                    (0.0, leftover / (n as f32 - 1.0))
-                } else {
-                    (0.0, 0.0)
-                }
-            }
-            Justify::SpaceAround => {
-                let unit = leftover / n as f32;
-                (unit / 2.0, unit)
-            }
-            Justify::SpaceEvenly => {
-                let unit = leftover / (n as f32 + 1.0);
-                (unit, unit)
-            }
+            .collect();
+        let lines: Vec<Vec<usize>> = if st.flex_wrap == Wrap::NoWrap {
+            vec![(0..n).collect()]
+        } else {
+            break_lines(&main_boxes, content_main, gap_main)
         };
 
-        let mut cursor = lead;
-        for p in plans.iter() {
-            let child = &mut node.children[p.index];
-            let cs = child.style;
-            let (m_main_start, m_cross_start, m_cross_total) = if row {
-                (p.margin.left, p.margin.top, p.margin.vertical())
-            } else {
-                (p.margin.top, p.margin.left, p.margin.horizontal())
-            };
-            // Cross size/position.
-            let align = if cs.align_self == Align::Auto { st.align_items } else { cs.align_self };
-            let mut cross_size = p.cross;
-            let cross_pos;
-            match align {
-                Align::Stretch => {
-                    let cross_auto = if row { cs.height.is_undefined() || cs.height.is_auto() } else { cs.width.is_undefined() || cs.width.is_auto() };
-                    if cross_auto {
-                        cross_size = (content_cross - m_cross_total).max(0.0);
+        // ---- per-line flex grow / shrink and main-axis clamping -----------
+        for line in &lines {
+            let gaps_total = if line.len() > 1 { gap_main * (line.len() as f32 - 1.0) } else { 0.0 };
+            let used: f32 = line.iter().map(|&pi| main_boxes[pi]).sum();
+            let free = content_main - used - gaps_total;
+            if free > 0.0 {
+                let total_grow: f32 = line
+                    .iter()
+                    .map(|&pi| node.children[plans[pi].index].style.flex_grow.max(0.0))
+                    .sum();
+                if total_grow > 0.0 {
+                    for &pi in line {
+                        let g = node.children[plans[pi].index].style.flex_grow.max(0.0);
+                        plans[pi].main += free * g / total_grow;
                     }
-                    cross_pos = m_cross_start;
                 }
-                Align::Center => {
-                    cross_pos = (content_cross - cross_size - m_cross_total) / 2.0 + m_cross_start;
-                }
-                Align::FlexEnd => {
-                    cross_pos = content_cross - cross_size - (m_cross_total - m_cross_start);
-                }
-                _ => {
-                    // FlexStart, Baseline (falls back to flex-start in
-                    // this port), and the space-* values (meaningful
-                    // only for align-content, not a single child).
-                    cross_pos = m_cross_start;
+            } else if free < 0.0 {
+                let denom: f32 = line
+                    .iter()
+                    .map(|&pi| node.children[plans[pi].index].style.flex_shrink.max(0.0) * plans[pi].base_main)
+                    .sum();
+                if denom > 0.0 {
+                    for &pi in line {
+                        let s = node.children[plans[pi].index].style.flex_shrink.max(0.0) * plans[pi].base_main;
+                        plans[pi].main = (plans[pi].main + free * s / denom).max(0.0);
+                    }
                 }
             }
-            let (mn_c, mx_c) = if row {
-                (cs.min_height.resolve(Some(content_h)), cs.max_height.resolve(Some(content_h)))
-            } else {
-                (cs.min_width.resolve(Some(content_w)), cs.max_width.resolve(Some(content_w)))
-            };
-            cross_size = clamp(cross_size, mn_c, mx_c);
+            for &pi in line {
+                let cs = &node.children[plans[pi].index].style;
+                let (mn, mx) = if row {
+                    (cs.min_width.resolve(Some(content_w)), cs.max_width.resolve(Some(content_w)))
+                } else {
+                    (cs.min_height.resolve(Some(content_h)), cs.max_height.resolve(Some(content_h)))
+                };
+                plans[pi].main = clamp(plans[pi].main, mn, mx);
+            }
+        }
 
-            let margin_box_main = p.main + if row { p.margin.horizontal() } else { p.margin.vertical() };
-            let box_start = if reverse {
-                content_main - cursor - margin_box_main
-            } else {
-                cursor
-            };
-            let main_pos = box_start + m_main_start;
-            cursor += margin_box_main + gap_main + between;
+        // ---- line cross sizes, baselines, align-content -------------------
+        // Snapshot the plans in ChildMeasure form for the shared
+        // line-cross computation (cross sizes clamped on the cross axis).
+        let items: Vec<ChildMeasure> = plans
+            .iter()
+            .map(|p| {
+                let child = &node.children[p.index];
+                let cs = child.style;
+                let (mn_c, mx_c) = if row {
+                    (cs.min_height.resolve(Some(content_h)), cs.max_height.resolve(Some(content_h)))
+                } else {
+                    (cs.min_width.resolve(Some(content_w)), cs.max_width.resolve(Some(content_w)))
+                };
+                let cross = clamp(p.cross, mn_c, mx_c);
+                let (cross_start_margin, cross_end_margin, cross_total) = if row {
+                    (p.margin.top, p.margin.bottom, p.margin.vertical())
+                } else {
+                    (p.margin.left, p.margin.right, p.margin.horizontal())
+                };
+                let effective_align = if cs.align_self == Align::Auto { st.align_items } else { cs.align_self };
+                let (bw, bh) = if row { (p.main, cross) } else { (cross, p.main) };
+                ChildMeasure {
+                    main_box: p.main + if row { p.margin.horizontal() } else { p.margin.vertical() },
+                    cross_box: cross + cross_total,
+                    cross,
+                    cross_start_margin,
+                    cross_end_margin,
+                    baseline: child.baseline_for(bw, bh),
+                    baseline_aligned: row && effective_align == Align::Baseline,
+                }
+            })
+            .collect();
+        let mut line_crosses: Vec<f32> = Vec::new();
+        let mut line_baselines: Vec<f32> = Vec::new();
+        for line in &lines {
+            let (lc, lb) = line_cross_and_baseline(&items, line);
+            line_crosses.push(lc);
+            line_baselines.push(lb);
+        }
+        if lines.len() == 1 {
+            // A single line spans the container's whole content cross
+            // size (the CSS/Yoga single-line rule).
+            line_crosses[0] = content_cross;
+        }
+        // align-content distributes the leftover cross space between
+        // lines; it has no effect on a single-line container.
+        let (lead_cross, between_cross) = if lines.len() > 1 {
+            let lines_total: f32 = line_crosses.iter().sum();
+            let extra = (content_cross - lines_total - gap_cross * (lines.len() as f32 - 1.0)).max(0.0);
+            match st.align_content {
+                Align::Center => (extra / 2.0, 0.0),
+                Align::FlexEnd => (extra, 0.0),
+                Align::Stretch => {
+                    let add = extra / lines.len() as f32;
+                    for lc in line_crosses.iter_mut() {
+                        *lc += add;
+                    }
+                    (0.0, 0.0)
+                }
+                Align::SpaceBetween => (0.0, extra / (lines.len() as f32 - 1.0)),
+                Align::SpaceAround => {
+                    let unit = extra / lines.len() as f32;
+                    (unit / 2.0, unit)
+                }
+                Align::SpaceEvenly => {
+                    let unit = extra / (lines.len() as f32 + 1.0);
+                    (unit, unit)
+                }
+                _ => (0.0, 0.0), // FlexStart, Auto, Baseline: pack at cross-start.
+            }
+        } else {
+            (0.0, 0.0)
+        };
+        let mut line_offsets: Vec<f32> = Vec::new();
+        {
+            let mut c = lead_cross;
+            for lc in &line_crosses {
+                line_offsets.push(c);
+                c += *lc + gap_cross + between_cross;
+            }
+        }
 
-            let (x, y, cw, ch) = if row {
-                (origin_x + main_pos, origin_y + cross_pos, p.main, cross_size)
-            } else {
-                (origin_x + cross_pos, origin_y + main_pos, cross_size, p.main)
+        // ---- per-line justify + placement ---------------------------------
+        for (li, line) in lines.iter().enumerate() {
+            let line_len = line.len();
+            let gaps_total = if line_len > 1 { gap_main * (line_len as f32 - 1.0) } else { 0.0 };
+            let final_used: f32 = line
+                .iter()
+                .map(|&pi| plans[pi].main + if row { plans[pi].margin.horizontal() } else { plans[pi].margin.vertical() })
+                .sum();
+            let leftover = (content_main - final_used - gaps_total).max(0.0);
+            let (lead, between) = match st.justify_content {
+                Justify::FlexStart => (0.0, 0.0),
+                Justify::Center => (leftover / 2.0, 0.0),
+                Justify::FlexEnd => (leftover, 0.0),
+                Justify::SpaceBetween => {
+                    if line_len > 1 {
+                        (0.0, leftover / (line_len as f32 - 1.0))
+                    } else {
+                        (0.0, 0.0)
+                    }
+                }
+                Justify::SpaceAround => {
+                    let unit = leftover / line_len as f32;
+                    (unit / 2.0, unit)
+                }
+                Justify::SpaceEvenly => {
+                    let unit = leftover / (line_len as f32 + 1.0);
+                    (unit, unit)
+                }
             };
-            child.layout = Layout { x, y, width: cw, height: ch };
-            apply_relative_offset(child, Some(content_w), Some(content_h), dir);
+            let line_cross = line_crosses[li];
+            let line_baseline = line_baselines[li];
+            let line_offset = line_offsets[li];
+
+            let mut cursor = lead;
+            for &pi in line {
+                let p_main = plans[pi].main;
+                let p_cross = plans[pi].cross;
+                let p_margin = plans[pi].margin;
+                let child_index = plans[pi].index;
+                let (m_main_start, m_cross_start, m_cross_total) = if row {
+                    (p_margin.left, p_margin.top, p_margin.vertical())
+                } else {
+                    (p_margin.top, p_margin.left, p_margin.horizontal())
+                };
+                let align = {
+                    let cs = node.children[child_index].style;
+                    if cs.align_self == Align::Auto { st.align_items } else { cs.align_self }
+                };
+                let mut cross_size = p_cross;
+                if align == Align::Stretch {
+                    let cs = node.children[child_index].style;
+                    let cross_auto = if row { cs.height.is_undefined() || cs.height.is_auto() } else { cs.width.is_undefined() || cs.width.is_auto() };
+                    if cross_auto {
+                        cross_size = (line_cross - m_cross_total).max(0.0);
+                    }
+                }
+                let (mn_c, mx_c) = {
+                    let cs = node.children[child_index].style;
+                    if row {
+                        (cs.min_height.resolve(Some(content_h)), cs.max_height.resolve(Some(content_h)))
+                    } else {
+                        (cs.min_width.resolve(Some(content_w)), cs.max_width.resolve(Some(content_w)))
+                    }
+                };
+                cross_size = clamp(cross_size, mn_c, mx_c);
+                let cross_pos_in_line = match align {
+                    Align::Center => (line_cross - cross_size - m_cross_total) / 2.0 + m_cross_start,
+                    Align::FlexEnd => line_cross - cross_size - (m_cross_total - m_cross_start),
+                    Align::Baseline if row => {
+                        let (bw, bh) = (p_main, cross_size);
+                        let b = node.children[child_index].baseline_for(bw, bh);
+                        line_baseline - b
+                    }
+                    _ => {
+                        // FlexStart, Stretch, column-direction Baseline
+                        // (baseline alignment is a row-container
+                        // feature; columns fall back to flex-start, as
+                        // in CSS), and the space-* values (meaningful
+                        // only for align-content, not a single child).
+                        m_cross_start
+                    }
+                };
+                let mut cross_pos = line_offset + cross_pos_in_line;
+                if wrap_reverse {
+                    // Mirror the border box within the content cross
+                    // extent: lines stack from the cross-end side and
+                    // cross-start alignment flips to cross-end.
+                    cross_pos = content_cross - cross_pos - cross_size;
+                }
+
+                let margin_box_main = p_main + if row { p_margin.horizontal() } else { p_margin.vertical() };
+                let box_start = if reverse {
+                    content_main - cursor - margin_box_main
+                } else {
+                    cursor
+                };
+                let main_pos = box_start + m_main_start;
+                cursor += margin_box_main + gap_main + between;
+
+                let child = &mut node.children[child_index];
+                let (x, y, cw, ch) = if row {
+                    (origin_x + main_pos, origin_y + cross_pos, p_main, cross_size)
+                } else {
+                    (origin_x + cross_pos, origin_y + main_pos, cross_size, p_main)
+                };
+                child.layout = Layout { x, y, width: cw, height: ch };
+                apply_relative_offset(child, Some(content_w), Some(content_h), dir);
+            }
         }
     }
 

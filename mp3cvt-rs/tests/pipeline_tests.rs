@@ -259,13 +259,13 @@ fn probe_non_mp4_is_code_10() {
 }
 
 #[test]
-fn jni_mirror_without_codec_returns_false_and_writes_nothing() {
+fn jni_mirror_with_undecodable_samples_returns_false_and_writes_nothing() {
     let (data, _) = make_m4a();
     let src = tmp_path("in.m4a");
     let dst = tmp_path("out.mp3");
     std::fs::write(&src, &data).unwrap();
     let ok = mp3cvt::convert_m4a_to_mp3(424_001, &src, &dst, 192);
-    assert!(!ok, "no codec supplied, so conversion must not succeed");
+    assert!(!ok, "synthetic samples are not valid AAC, so conversion must fail");
     assert!(!dst.exists(), "no output may be fabricated");
     let _ = std::fs::remove_file(&src);
 }

@@ -79,32 +79,26 @@ simply the load name the SSDK's own loader is handed (see below).
 
 ### Dead ends / limits (kept honest)
 
-* **Registration is recovered; per-opcode bodies are still unknown.**
-  (REA/Ghidra audit update, 2026-12-02 — evidence:
-  `~/workspace/snaptube-re/rea-audit/pglarmor-nms.md`.) The string
-  decryptor (`FUN_00115304`, ELF 0x15304) is the *same* XOR codec as
-  pglarmor's (`dst[i] = src[i] ^ key[i]` while `key[i] != 0`).
-  `JNI_OnLoad` (@ `0x157a4`, 296 bytes) XOR-decodes the token
-  `"5256"`, converts it with a statically linked `strtoll`, and the
-  continuation is computed as `0x115A2E − (5256 >> 2)` = ELF 0x1550C,
-  where registration lives: `GetEnv` at JNI 1.6 (`0x10006`),
-  `FindClass` on `com/pgl/ssdk/ces/a` (stack-built, dots rewritten to
-  slashes in place), `NewGlobalRef`, then `RegisterNatives` with
-  exactly **1 method** — name `"meta"`, signature
+* **Registration is recovered** (REA/Ghidra audit, 2026-12-02 —
+  evidence: `~/workspace/snaptube-re/rea-audit/pglarmor-nms.md`).
+  The string decryptor (`FUN_00115304`, ELF 0x15304) is the *same*
+  XOR codec as pglarmor's (`dst[i] = src[i] ^ key[i]` while
+  `key[i] != 0`). `JNI_OnLoad` (@ `0x157a4`, 296 bytes) XOR-decodes
+  the token `"5256"`, converts it with a statically linked
+  `strtoll`, and the continuation is computed as
+  `0x115A2E − (5256 >> 2)` = ELF 0x1550C, where registration lives:
+  `GetEnv` at JNI 1.6 (`0x10006`), `FindClass` on
+  `com/pgl/ssdk/ces/a` (stack-built, dots rewritten to slashes in
+  place), `NewGlobalRef`, then `RegisterNatives` with exactly
+  **1 method** — name `"meta"`, signature
   `(ILandroid/content/Context;Ljava/lang/Object;)Ljava/lang/Object;`,
   function pointer ELF 0x3A0BC. Error returns: `−20` if `GetEnv`
   fails, `−10` if `FindClass`/exception fails, `−3` if
-  `RegisterNatives` fails. The `meta()` implementation at 0x3A0BC is
-  an entry stub of the same family (state seeds `0x14` / `0x43`,
-  pointer-encoding constant `0x67DF58`) that carries the opcode in an
-  args struct into the computed-jump flattened region — so
-  **per-opcode semantics remain STILL-UNKNOWN**: the entry mechanism
-  is precisely characterised, but no per-opcode body could be
-  attributed (Ghidra's jump-table recovery fails on the trampoline).
-  The opcode table in this crate is therefore still documented by
-  *Java call site*, never by invented meaning. The two exceptions
-  pinned by their callers are `172` (boot id) and `224` (feature
-  hash).
+  `RegisterNatives` fails.
+* **Per-opcode bodies: RECOVERED in the follow-up audit (below)**
+  for the setter/getter family; a bounded residue remains unknown
+  and is listed there explicitly — nothing in that residue is
+  implemented or guessed.
 * `androguard` was **not** actually present in the provided Python
   venv (only `capstone` + `pyelftools` were). The DEX work was done
   with a hand-written minimal DEX parser (header / string, type,
@@ -176,6 +170,82 @@ static String getBootid();            // = (String) meta(172, null, null)
   `codes::java_dispatch`. These have no Rust equivalent and are
   tabulated, not ported.
 
+## Recovered per-opcode bodies (follow-up audit, 2026-12-02)
+
+The earlier audit stopped at the `meta()` entry stub because
+Ghidra's jump-table recovery fails on the trampoline
+(`FUN_0013dea4`). This follow-up (Ghidra 12.2 headless decompile of
+all 353 functions + offline string decryption) broke through:
+
+1. **The stub's second codec is RC4, not XOR.** The helper the stub
+   calls (`FUN_0011c7a4` → core `FUN_0011c3f8`, ELF `0x1C3F8`) is
+   textbook RC4: a 256-byte S-box key-scheduled with
+   `key[i mod keylen]`, then PRGA XOR. (The audit's "naive XOR does
+   not yield ASCII" observation is explained — it was never XOR.)
+2. **The `meta` token decrypts to `"38816"`** (cipher @ `0x1008F`,
+   5 bytes; key @ `0x10094`, 4 bytes), so the flattened body entry
+   is `0x3A749 − (38816 >> 5)` = **ELF `0x3A28C`** — exactly the
+   function Ghidra had already carved there (`FUN_0013a28c`,
+   ~11 KB), a classic OLLVM flattened state machine over the args
+   struct `{env, code, ctx, arg}`.
+3. **333 encrypted strings decrypted offline** by replaying both
+   codecs (RC4 `FUN_0011c7a4` sites and XOR `FUN_00115304` sites)
+   over every decompiled call site: JNI class/method names,
+   `/proc/…` paths, system-property names, emulator/hook
+   fingerprints, the report-field names, etc. This pins what most
+   helper functions do.
+4. **Per-opcode dispatch traced** through the state machine: each
+   opcode's first states convert the argument with a decompiled
+   JNI helper (`FUN_00117998` String→C string via
+   `getBytes("utf-8")`; `FUN_00116354` = `strtoll`;
+   `FUN_0011826c` = `Integer.intValue()`; `FUN_0011860c` =
+   `Boolean.booleanValue()`; `FUN_001162c0` = `strdup`) and store
+   it into a distinct global, or call a dedicated helper and box
+   its result. The return slot is zeroed on entry, so opcodes with
+   no return-object state return `null`.
+
+### Implemented in `src/recovered.rs` (`RecoveredBackend`)
+
+| Code | Recovered body (evidence) |
+|---|---|
+| 101 | `strtoll(String arg)` → global `0x510E8`; returns null |
+| 105 | `strtoll(String arg)` → global `0x510EC`; returns null |
+| 102, 103, 104, 106, 107, 108, 109, 111, 115, 152, 153, 159 | String arg → C string stored into a distinct global each (`0x523A0`, `0x523C8`, `0x523D8`, ptr-slots `0x4C588/598/5A0/590`, `0x523D0`, `0x523B0`, `0x523B8`, `0x523C0`, `0x52480`); conversion failure = no store; returns null |
+| 114 | `Integer.intValue()` → global `0x523A8`; returns null |
+| 165, 166, 167 | `Boolean.booleanValue()` → flag bytes `0x52488/8C/90`; returns null |
+| 171 | `FUN_00124efc`: counter `0x50F6C` ++ (both counters reset at 999999); with an arg, stores its C string into `0x522B0` and bumps `0x50F68` (unconvertible arg stores the literal `"!error!"`); returns null |
+| 172 | `FUN_0011dfb8` reads up to 36 bytes of `/proc/sys/kernel/random/boot_id` → Java String (fully confirms the caller-pinned boot-id semantics) |
+| 303 | `FUN_00128fa8` returns the cached token string (buffer `0x522C8`), loading it via `FUN_00129cdc` from the on-disk cache when empty; the cache *writer* (302) is not ported, so the port models the load via `load_token_cache` |
+
+### Documented but NOT implemented (evidence-bounded)
+
+| Code | What the evidence shows | Why not implemented |
+|---|---|---|
+| 110 | Java-called, but **no branch exists** in the native dispatch — falls through, returns null | Already the behaviour of both backends |
+| 154 | Returns `Long` bitmask from `FUN_00135c40` (integrity table check) after `Debug.isDebuggerConnected` / app-process checks | Runtime/JNI-state dependent |
+| 155 | Returns `Boolean`: system-property lookup (`FUN_0011c8e8` ids `0x106C`/`0x1075`) compared against decrypted `"adb"` / `"run"` (`FUN_00139348`) | Android property service dependent; exact property-id → name mapping not fully attributed |
+| 156 | Returns `Boolean` byte produced by `FUN_0013ecb0` | Helper is itself a large flattened collector |
+| 157 | Returns `String[]` built by `FUN_0013fb14` from decrypted `/sdcard/…` directory lists (`FUN_0013f640`) | Selection logic inside the helper not fully attributed |
+| 158 | Calls `FUN_0013dfb0`: stat/read inspection of the file named by the String arg via `/proc/self/fd/%d`, producing a bitmask (bits for uid/gid ≠ 1000, unreadable, content ≠ arg) | Exact return boxing path not fully attributed |
+| 160 | Reads two `i32` words from the argument into globals `0x52854/58` (`FUN_0013e358/364`) | Argument's Java type not pinned by any call site |
+| 162 | Returns `Integer` environment-check bitmask computed by `FUN_0011f4c0` (zygote SELinux context, emulator properties, …), cached behind a 999999 sentinel | Runtime dependent |
+| 200, 601 | Tested by the dispatch but reach no distinct work state | Reserved / no-op in this build |
+| 222 | Counter `0x52500` ++; trampolines (`"762167"` token, `FUN_001397d8`) with elements 0/1 of an `Object[]` arg | Target region not decompiled to attributable semantics; no Java call site |
+| 223 | `FUN_001361f4`: parses the `byte[]` arg with the `FUN_00125144` parser and returns `Integer` 0 / −1 from the parsed field at `+0x20` | The `FUN_0012667c` parser format is unrecovered |
+| 224 | Enters the feature-hash core `FUN_0012b4f4` via the stub `FUN_001359fc` (data tables `0x4C1F0/220`) and returns its `Map` | Core is a second flattened region; its composition was not lifted in this pass |
+| 227 | String arg → `FUN_001358c8` (transform via `FUN_0012b3f4` + `FUN_0011c214`, mode 1) into a heap buffer | Transform variant not confirmed (Base64-family, not proven) |
+| 301 | Dedicated flattened collector at ELF `0x2917C` (token `"448932"` via `FUN_00129038`); strings include `READ_EXTERNAL_STORAGE`, `/system/bin/app_process`, `ro.serialno`, `8.1.0.0.overseas-rc.2` | 486-line flattened body not fully attributed; no constant Java call site (possibly the unpinned `ao.run()` code) |
+| 302 | `FUN_00128d68`: parses the `byte[]` arg (`FUN_00125144`), extracts a length-checked (1–254) string field, caches it as the token (`0x522C8`), returns it as a String (or `Integer(0)` when unchanged), and persists it via `FUN_00129fac` | Same unrecovered parser as 223 |
+
+**What would be needed for the residue:** a lifter for the two
+remaining flattened regions (`0x2B4F4`, `0x2917C`), recovery of the
+`FUN_0012667c` byte-format parser, or dynamic instrumentation
+(Frida on a device/emulator) to observe `meta()` returns per
+opcode — none of which is available to this static-only,
+CI-only workflow. No behaviour above the evidence line has been
+invented: every unimplemented opcode returns `None` (Java `null`)
+from both backends.
+
 ## Port scope
 
 | Original | This crate |
@@ -187,7 +257,7 @@ static String getBootid();            // = (String) meta(172, null, null)
 | `ces.a.njss` null-unless-initialised routing | `njss` |
 | SSDK token/report endpoint templates | `endpoint` (verbatim string shapes) |
 | Base64 (standard alphabet table in `.rodata`) | `base64` (RFC 4648 codec) |
-| Native `meta()` bodies per opcode | **Not ported** — the registration of `meta` is fully recovered (see Dead ends), but the per-opcode bodies remain inside the computed-jump flattened region and are still unknown; modelled by the `NativeBackend` trait, whose default (`UnavailableBackend`) returns `None`, exactly as Java behaves when the `.so` is missing/load-fails |
+| Native `meta()` bodies per opcode | **Partially ported** — the flattened body at ELF `0x3A28C` was recovered in the follow-up audit (see "Recovered per-opcode bodies" above): the setter/getter family (101–171 range, 172, 303) is implemented in `recovered::RecoveredBackend`; the documented residue (154–158, 160, 162, 200, 222–224, 227, 301, 302, 601) stays `None`. The default (`UnavailableBackend`) still returns `None` for everything, exactly as Java behaves when the `.so` is missing/load-fails |
 | Java collector switch (`ces.b.a`) internals | **Not ported** — Android-framework wrappers; tabulated in `codes::java_dispatch` only |
 
 Pure Rust, `#![forbid(unsafe_code)]`, zero dependencies.
@@ -200,6 +270,7 @@ src/lib.rs       identity constants, MetaValue, NativeBackend, njss
 src/codes.rs     meta() opcode tables (native + Java dispatch)
 src/config.rs    PglSsConfig / Builder + DEX-exact constants
 src/manager.rs   PglSsManager model + get_boot_id
+src/recovered.rs RecoveredBackend: evidence-backed meta() opcodes
 src/endpoint.rs  /ssdk/sd/token and /ssdk/v2/r path builders
 src/base64.rs    RFC 4648 Base64 codec
 tests/api.rs     integration tests over the public surface

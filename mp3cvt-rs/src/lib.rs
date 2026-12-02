@@ -29,21 +29,32 @@
 //! - MP4/M4A parsing: sample tables, the `mp4a`/`esds`
 //!   AudioSpecificConfig, and `meta/ilst` metadata incl. lyrics.
 //! - DASH (fragmented MP4) detection and combining to a plain MP4.
+//! - **Real codecs, in pure Rust**: [`aac::LcAacDecoder`] — an AAC-LC
+//!   decoder (Huffman spectral decoding, IMDCT with sine/KBD windows,
+//!   TNS, PNS, MS/intensity joint stereo) covering the FAAD2 role for
+//!   LC streams — and [`mp3enc::ShineMp3Encoder`] — a Shine-style
+//!   MPEG-1 Layer III encoder (polyphase filterbank, MDCT, Huffman
+//!   coding) covering the Shine role. [`convert::convert_m4a_to_mp3`]
+//!   runs them end to end.
 //!
 //! ## What it deliberately does NOT cover
 //!
-//! The AAC decoder and MP3 encoder cores. They sit behind the
-//! [`convert::AacDecoder`] / [`convert::Mp3Encoder`] traits; without
-//! supplied implementations the pipeline fails with
-//! [`error::Error::CodecOutOfScope`] instead of fabricating output.
-//! The M4A metadata *write* path of `M4ANativeLib` (which round-trips
-//! through Android `MediaMetadataCompat` and bitmap cover art) is
-//! likewise not ported — metadata is read-only here. See README.
+//! HE-AAC (SBR/PS) is not decoded — only the AAC-LC core. The M4A
+//! metadata *write* path of `M4ANativeLib` (which round-trips through
+//! Android `MediaMetadataCompat` and bitmap cover art) is likewise
+//! not ported — metadata is read-only here. See README.
 
+pub mod aac;
+pub mod aac_tables;
 pub mod convert;
 pub mod dash;
 pub mod error;
+pub mod mp3_tables;
+pub mod mp3enc;
 pub mod mp4;
+
+pub use aac::{decode_adts_stream, LcAacDecoder};
+pub use mp3enc::ShineMp3Encoder;
 
 pub use convert::{
     clamp_bitrate, convert_m4a_to_mp3, convert_with_codecs, is_cancelled, probe_convertible,

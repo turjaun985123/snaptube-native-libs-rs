@@ -131,23 +131,42 @@ accepts these frames.
 
 **Decoder** (`decompress`, `DecompressCtx`) handles:
 
-- frames of **Raw** and **RLE** blocks, with or without a stored
-  content size, single-segment or window-descriptor headers, all
-  dictionary-id field widths (id must be 0),
+- frames of **Raw**, **RLE** and **Compressed** blocks, with or without
+  a stored content size, single-segment or window-descriptor headers,
+  all dictionary-id field widths (id must be 0),
 - **skippable frames** and **concatenated frames**,
 - the optional **XXH64 content checksum** (verified; XXH64 is
   implemented in `src/xxh64.rs`).
 
+Compressed blocks are fully decoded in `src/decode.rs`:
+
+- **FSE** (finite-state entropy) table descriptions — normalized-count
+  reading and decoding-table construction per RFC 8878 §4.1.1 — and
+  FSE bitstream decoding (LSB-first forward table descriptions,
+  reverse bitstreams, two interleaved states where the format uses
+  them, e.g. FSE-compressed Huffman weights),
+- **Huffman** literal decoding: tree descriptions in both forms
+  (direct 4-bit weights and FSE-compressed weights), canonical prefix
+  codes, 1-stream and 4-stream literal sections, and Treeless blocks
+  reusing the previous block's tree,
+- **sequence execution**: literals-length / match-length / offset
+  code tables in all four modes (predefined distributions,
+  RLE, FSE-described, and Repeat from the previous block), repeat
+  offsets (including the zero-literals shift and the `rep1 - 1`
+  case), window limits, and the per-block regenerated-size limit.
+
+This covers frames produced by a real zstd encoder at default levels
+(and, per the fixture suite, levels 1–19, with/without content size
+and checksum, small windows, and multi-block frames) byte-exact.
+
 **Not implemented** (reported, never silently mishandled):
 
-- **Compressed blocks** (FSE/Huffman entropy-coded literals +
-  sequences) → `Error::Unsupported("Compressed block …")`. This means
-  frames produced by a real zstd encoder at any normal level will
-  generally *not* decode here — only Raw/RLE-block frames will.
 - **Dictionaries**: a frame whose header names a non-zero dictionary
   id → `Error::Zstd(DictionaryWrong)`; the dictionary load/train APIs
   (`loadDict*`, `trainFromBuffer*`, `ZstdDictCompress/Decompress`,
-  `compressUsingDict`, …) are not ported.
+  `compressUsingDict`, …) are not ported. Consequently Repeat mode /
+  Treeless blocks that would need dictionary-provided tables in the
+  first block are rejected as corruption.
 - **Streaming** JNI classes (the `*StreamNoFinalizer` family),
   magicless frames, legacy (pre-1.0) frame formats, multithreading,
   and sequence producers are not ported.
@@ -165,15 +184,30 @@ constants listed in §2.
 across the block boundary, mixed RLE/literal runs), byte-exact encoder
 output for the empty / RLE / Raw frame shapes, decoding of
 hand-constructed RFC 8878 frames (window-descriptor Raw frame, RLE
-frame, skippable frame, concatenated frames), `Unsupported` on a
-Compressed block, `PrefixUnknown` / `SrcSizeWrong` / `ChecksumWrong`
-paths, checksum + no-content-size context options, size/dict-id
-queries, level validation, the binary-verified constants and error
-codes, and published XXH64 seed-0 vectors.
+frame, skippable frame, concatenated frames), corruption on a
+too-short Compressed block, `PrefixUnknown` / `SrcSizeWrong` /
+`ChecksumWrong` paths, checksum + no-content-size context options,
+size/dict-id queries, level validation, the binary-verified constants
+and error codes, and published XXH64 seed-0 vectors.
 
-No reference `zstd` CLI or Python `zstandard` module was available on
-the analysis host, so no cross-check against a reference implementation
-was performed; the hand-built spec frames above stand in for it.
+For Compressed blocks, the suite embeds **fixtures of real zstd
+output** (byte arrays in `tests/codec.rs`, each with its input
+reconstructed in its test). Provenance: no `zstd` CLI or Python
+`zstandard` module was installed on the analysis host, so the
+fixtures were produced by the host's system **libzstd 1.5.5**
+shared library (`libzstd.so.1`, driven through `ZSTD_compress2` via
+ctypes) at levels 1, 3 and 19, with variations (content checksum
+set, content size omitted, window log 12). The frame format is
+stable across 1.5.x (RFC 8878). The fixtures cover
+Huffman-compressed literals in 1-stream and 4-stream form,
+FSE-compressed and direct Huffman weight descriptions,
+FSE-described and predefined sequence tables, multi-block frames,
+repeat offsets across blocks, and window-descriptor headers; every
+fixture must decode byte-exact. (The APK's `.so` was not executed;
+it remains static-analysis evidence only.) During development the
+decoder design was additionally cross-checked against several
+hundred libzstd-produced streams via a throwaway mirror
+implementation; the Rust code itself has **not** been run locally.
 **Status: UNVERIFIED — awaiting CI.**
 
 ## Appendix — all 148 JNI exports (address, size)

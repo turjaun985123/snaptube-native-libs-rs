@@ -18,12 +18,13 @@
 //!    record of decode/encode error codes, time cost, cancellation,
 //!    audio duration and fopen errno.
 //!
-//! The codec cores themselves (a full AAC decoder and a full MP3
-//! encoder) are **out of scope** for this port. They sit behind the
-//! [`AacDecoder`] / [`Mp3Encoder`] traits: supply implementations and
-//! the pipeline runs end to end; supply none and the pipeline validates
-//! the input, then fails with [`Error::CodecOutOfScope`] — it never
-//! fabricates MP3 output.
+//! The codec cores sit behind the [`AacDecoder`] / [`Mp3Encoder`]
+//! traits. This crate ships real pure-Rust implementations —
+//! [`crate::aac::LcAacDecoder`] (an AAC-LC decoder in the FAAD2 role)
+//! and [`crate::mp3enc::ShineMp3Encoder`] (an MPEG-1 Layer III encoder
+//! in the Shine role) — and [`convert_m4a_to_mp3`] runs the pipeline
+//! with them end to end. The traits remain so other codec
+//! implementations can be substituted in tests or experiments.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -242,34 +243,14 @@ fn run_encode_loop(
 /// The JNI-mirror entry point:
 /// `convertM4aToMp3(JLjava/lang/String;Ljava/lang/String;I)Z`.
 ///
-/// With no codec implementation available in this pure-Rust port, this
-/// validates the input through the recovered pre-codec stages and then
-/// returns `false` (via [`Error::CodecOutOfScope`] internally) rather
-/// than pretending to encode. Use [`convert_with_codecs`] with real
-/// [`AacDecoder`] / [`Mp3Encoder`] implementations for actual output.
+/// Runs the full pipeline with the crate's real codecs
+/// ([`crate::aac::LcAacDecoder`] + [`crate::mp3enc::ShineMp3Encoder`])
+/// and returns whether the conversion succeeded; on any failure the
+/// partial output file is removed by the pipeline and this returns
+/// `false`.
 pub fn convert_m4a_to_mp3(token: i64, src: &Path, dst: &Path, bitrate_kbps: i32) -> bool {
-    struct NoCodec;
-    impl AacDecoder for NoCodec {
-        fn configure(&mut self, _asc: &[u8], _sr: u32, _ch: u16) -> CvtResult<()> {
-            Err(Error::CodecOutOfScope)
-        }
-        fn decode_frame(&mut self, _frame: &[u8]) -> CvtResult<Vec<i16>> {
-            Err(Error::CodecOutOfScope)
-        }
-    }
-    impl Mp3Encoder for NoCodec {
-        fn configure(&mut self, _sr: u32, _ch: u16, _br: i32) -> CvtResult<()> {
-            Ok(())
-        }
-        fn encode(&mut self, _pcm: &[i16]) -> CvtResult<Vec<u8>> {
-            Err(Error::CodecOutOfScope)
-        }
-        fn flush(&mut self) -> CvtResult<Vec<u8>> {
-            Err(Error::CodecOutOfScope)
-        }
-    }
-    let mut dec = NoCodec;
-    let mut enc = NoCodec;
+    let mut dec = crate::aac::LcAacDecoder::new();
+    let mut enc = crate::mp3enc::ShineMp3Encoder::new();
     let mut no_progress = NoProgress;
     convert_with_codecs(token, src, dst, bitrate_kbps, &mut dec, &mut enc, &mut no_progress).is_ok()
 }

@@ -70,7 +70,7 @@ Imports worth noting: `crc32` (from libz — the meta digest is zlib
 CRC-32), `mmap`/`msync`/`flock`/`ftruncate` (memory-mapped data file),
 `getauxval` (feature detection for the ARMv8 CRC32/AES instructions).
 
-## 2. Encryption verdict — **AES support IS present in this build**
+## 2. Encryption verdict — **AES-128-CFB-128, present and now ported**
 
 Evidence, all from this binary:
 
@@ -87,12 +87,53 @@ Evidence, all from this binary:
   `armv8 AES instructions is supported`,
   `armv8 AES instructions is not supported`.
 
-**Port decision:** AES is *not* implemented. The key schedule/mode
-details are only partially recoverable statically, and a wrong AES is
-worse than none. Instead, the crate detects an encrypted store — a
-non-zero IV ("vector") recorded in the `.crc` meta file — and fails
-with `Error::EncryptedStore`. Plaintext stores (zero IV) are fully
-supported.
+**Mode pinned by decompilation/disassembly of the crypter**
+(REA/Ghidra evidence plus AArch64 disassembly of this exact binary;
+the crypter is MMKV's `AESCrypt`):
+
+- **Constructor @ ELF `0x5fa14`**: zeroes the object, copies the key
+  to `this+0x18` with length `min(key_len, 16)`, copies the vector
+  to `this+0x28` with length `min(vec_len, 16)` (no vector ⇒ the
+  `+0x18` bytes are copied to `+0x28`), allocates a 244-byte key
+  schedule at `this+0x8`, and tail-calls the AES **encrypt**-key
+  setup with `bits = 0x80`. ⇒ **AES-128 only; the key is the raw
+  `cryptKey` bytes truncated to 16 and zero-padded — no KDF, no
+  hashing.**
+- **`setVector` @ `0x5fb04` / `getVector` @ `0x5fb74`**: the vector
+  lives at crypter+0x28; `setVector` also zeroes the u32 byte
+  counter at crypter+0x4. `loadFromFile` (FUN_0014c3dc) feeds it the
+  16 bytes at **meta offset 12** — the IV is the `.crc` field of §3.2.
+- **Encrypt wrapper @ `0x5fb84`** tail-calls the core @ `0x60dd8`
+  with `(in, len, out, key_schedule, this+0x28, this+0x4)`. That
+  core is OpenSSL `CRYPTO_cfb128_encrypt` (encrypt direction): on
+  `num == 0` it AES-encrypts the ivec in place, then per byte
+  `out = in ^ ivec[num]`, stores `out` back into `ivec[num]`, and
+  sets `num = (num + 1) & 0xf`. **Decrypt wrapper @ `0x5fbb4`**
+  tail-calls the twin core @ `0x60f7c`, identical except it stores
+  the *input* byte into `ivec[num]`. ⇒ **CFB with a 128-bit segment
+  (CFB-128)**, using only the block-encrypt direction (hence only an
+  encrypt key schedule is ever built).
+- The stream is **one continuous CFB stream over the whole data
+  region**: the `(ivec, num)` state carries across appends in a
+  session, and a fresh open resets it to the meta IV. The meta CRC
+  is over the stored (ciphertext) bytes — `checkFileCRCValid`
+  (FUN_001405a0) CRCs the mmap'd file directly.
+- IV generation @ `0x5fbe4` fills 16 bytes from four `rand()` words
+  seeded with `time()`/`srand()` — a weak generator this port
+  deliberately does **not** copy (it uses clock/pid/counter-seeded
+  xorshift64*; an IV needs uniqueness per key, not secrecy).
+- The `reKey` export @ `0x3d5a8` (REA-decompiled) is a JNI shim
+  building a `std::string` from the key bytes and calling the core
+  `MMKV::reKey` @ FUN_00151100; empty/null key ⇒ the no-key path.
+
+**Port:** `src/aes.rs` implements AES-128 from FIPS-197 and CFB-128
+with the exact `(ivec, num)` carry semantics above, std-only.
+`Mmkv::open_with_crypt_key` decrypts / adopts encryption,
+`Mmkv::re_key` mirrors `reKey`, `crypt_key()` mirrors `cryptKey()`.
+Opening an encrypted store without a key still fails with
+`Error::EncryptedStore`; with a **wrong** key the ciphertext CRC
+passes (it covers ciphertext), so the guard is strict replay of the
+decrypted log — failure is reported as `Error::WrongCryptKey`.
 
 ## 3. On-disk format — as recovered
 
@@ -208,10 +249,27 @@ remain public-design placement, not binary-derived.
 
 **Not recovered:** the native meta struct's exact total size and tail
 padding (the REA audit proved a lower bound of 112 bytes; this port
-writes 128 bytes with a zeroed tail), the AES mode
-and key-derivation details, the multi-process/ashmem wire behaviour,
-and the expiration timestamp coding used by the `_v2` encoders. Those
-are documented gaps, not guesses dressed as facts.
+writes 128 bytes with a zeroed tail), the multi-process/ashmem wire
+behaviour, and the expiration timestamp coding used by the `_v2`
+encoders. Those are documented gaps, not guesses dressed as facts.
+(The AES mode and key handling *were* recovered in the encryption
+wave — see §2.)
+
+**Tombstone / per-type attempt (encryption wave, 2026-12-02):**
+- *Tombstone:* the null-value path of `encodeBytes` calls
+  FUN_00140f68 (ELF `0x40f68`); its disassembly shows it operating on
+  the in-memory dictionaries (plain dict @ this+0xe0, crypto dict @
+  this+0xc8) and delegating to FUN_00150460 — it does **not**
+  observably append an empty-value entry in that function, so the
+  on-disk tombstone encoding is **still not directly observed**.
+  This port keeps the public-design rule (empty value payload on
+  replay = deletion; `remove` appends an empty-payload entry),
+  labelled as design knowledge, not binary evidence.
+- *Per-type payloads:* only the Bytes path was traced end-to-end in
+  the REA audit (A11). The bool/i32/i64/f32/f64 codings in §3.1
+  remain public-design knowledge, consistent with the MiniPB
+  framing the binary demonstrably uses, but not individually
+  decompiled per type in this pass.
 
 ## 4. Java API surface (from `classes5.dex`, `com.tencent.mmkv.MMKV`)
 
@@ -269,17 +327,19 @@ only the stable public/native names are listed).
 | `trim` (compaction aspect) | `compact` (full write-back) |
 | `onMMKVCRCCheckFail` + `MMKVRecoverStrategic` | `Recovery::{Strict, Recover, Discard}` + `Error::CrcMismatch` |
 | `version()` | `native_version()` → `"1.3.14"` |
-| `reKey` / `cryptKey` / encryption | **not ported** — `Error::EncryptedStore` on detection |
+| `reKey` / `cryptKey` / `checkReSetCryptKey` / encryption | `re_key` / `crypt_key` / `check_re_set_crypt_key` / `open_with_crypt_key` (AES-128-CFB-128, §2); `Error::EncryptedStore` when no key is given, `Error::WrongCryptKey` when the key fails the replay guard |
 
 ## 5. Scope
 
 **Covered:** open/create of the file pair, append-only varint log,
 replay, core types (bool, i32, i64, u64, f32, f64, String, bytes),
 remove / remove-many / clear, compaction (full write-back), CRC
-validation with strict/recover/discard strategies, encrypted-store
-detection.
+validation with strict/recover/discard strategies, and
+**AES-128-CFB-128 encryption** (§2): open with a crypt key,
+re-key / decrypt-back via `re_key`, plaintext adoption of
+encryption, wrong-key guard.
 
-**Not covered:** AES encryption (see §2), per-key expiration
+**Not covered:** per-key expiration
 (`_v2` encoders, `enableAutoKeyExpire`), string sets
 (`encodeSet`/`decodeStringSet`), multi-process locking and ashmem,
 backup/restore-to-directory helpers, mmap (the port uses plain file
@@ -314,8 +374,33 @@ kv.sync()?;
   entry bytes, meta CRC/actual-size offsets), CRC corruption
   detection, recover-prefix, encrypted-store rejection, type
   mismatch, compaction, default instance id.
+- `src/aes.rs`: AES-128 FIPS-197 known-answer vectors (Appendix B
+  and the all-zero vector), NIST SP 800-38A CFB128-AES128 vectors
+  (F.3.13, two segments, encrypt + decrypt), chunked-feeding
+  equivalence (the `(ivec, num)` carry), key truncate/zero-pad.
+- `tests/integration.rs` (encryption): encrypted store round-trip
+  (set → close → reopen with the same key → values read back,
+  append-after-reopen stream continuation, on-disk ciphertext
+  contains no plaintext keys, meta IV non-zero at offset 12),
+  wrong key → `Error::WrongCryptKey`, `re_key` to a second key and
+  back to plaintext, plaintext store adopting encryption when
+  opened with a key, plaintext stores byte-unaffected.
 
 ## 8. Changelog
+
+- **Encryption wave — AES-128-CFB-128 ported (breaking-ish).**
+  The §2 "AES not implemented" decision is reversed on new
+  evidence: the crypter was decompiled/disassembled in this binary
+  (constructor `0x5fa14`, `setVector` `0x5fb04`, encrypt core
+  `0x60dd8`, decrypt core `0x60f7c`, `reKey` shim `0x3d5a8`) and the
+  mode is pinned as AES-128 CFB-128 with a raw truncated/zero-padded
+  key and the meta-IV stream model described in §2. New API:
+  `Mmkv::open_with_crypt_key[_and_recovery]`, `re_key`,
+  `check_re_set_crypt_key`, `crypt_key`, `is_encryption_enabled`,
+  `aes` module; new error `Error::WrongCryptKey`;
+  `Error::EncryptedStore` now means "encrypted, no key supplied".
+  CRC semantics made explicit: the digest covers the stored bytes
+  (ciphertext when encrypted), matching `checkFileCRCValid`.
 
 - **REA-audit correction — `.crc` meta layout (breaking).** The
   §3.2 layout from offset 12 was refuted by decompilation of

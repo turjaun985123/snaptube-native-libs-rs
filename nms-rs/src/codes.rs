@@ -88,9 +88,94 @@ pub const FEATURE_HASH: i32 = 224;
 pub const META_302: i32 = 302;
 /// Called from `com.pgl.ssdk.a4.a()` (whose result is a `String`;
 /// `a4` is the SSDK token holder — `reportNow` consults it before
-/// reporting — so this code is on the token path, but its exact
-/// semantics are not recoverable).
+/// reporting). Follow-up audit: `FUN_00128fa8` returns the cached
+/// token string (buffer `0x522C8`), loading it from the on-disk
+/// cache (`FUN_00129cdc`) when the in-memory cache is empty —
+/// implemented in `recovered::RecoveredBackend`.
 pub const META_303: i32 = 303;
+
+/// Codes the flattened native dispatch at ELF `0x3A28C` tests for
+/// but which have **no recovered Java call site** (follow-up audit,
+/// 2026-12-02). Their first dispatch states are known — `154`
+/// returns a `Long` integrity bitmask (`FUN_00135c40` after
+/// debugger/app-process checks), `155` returns a `Boolean` from a
+/// system-property comparison (decrypted literals `"adb"` / `"run"`),
+/// `156` returns a `Boolean` from `FUN_0013ecb0`, `157` returns a
+/// `String[]` built from decrypted `/sdcard/…` directory lists,
+/// `162` returns an `Integer` environment-check bitmask
+/// (`FUN_0011f4c0`), `227` converts its `String` argument through
+/// `FUN_001358c8` into a heap buffer, `301` enters a dedicated
+/// flattened collector at ELF `0x2917C` (permission / serial /
+/// version strings), `222` increments a counter and trampolines
+/// with the first two elements of an `Object[]` argument, and
+/// `200` / `601` reach no distinct work state (reserved/no-op in
+/// this build). None of these is implemented — see README.
+pub const META_154: i32 = 154;
+/// See [`META_154`].
+pub const META_155: i32 = 155;
+/// See [`META_154`].
+pub const META_156: i32 = 156;
+/// See [`META_154`].
+pub const META_157: i32 = 157;
+/// See [`META_154`].
+pub const META_162: i32 = 162;
+/// See [`META_154`].
+pub const META_200: i32 = 200;
+/// See [`META_154`].
+pub const META_222: i32 = 222;
+/// See [`META_154`].
+pub const META_227: i32 = 227;
+/// See [`META_154`].
+pub const META_301: i32 = 301;
+/// See [`META_154`].
+pub const META_601: i32 = 601;
+
+/// Is `code` tested anywhere in the recovered flattened native
+/// dispatch (`FUN_0013a28c`, ELF `0x3A28C`)? This is the native-side
+/// set, recovered 2026-12-02; it is a superset of the Java call-site
+/// set ([`is_native_code`]) — and it pointedly does **not** contain
+/// `110`: that Java-called code has no native branch and falls
+/// through the dispatch as a no-op returning `null`.
+pub fn native_dispatch_tested(code: i32) -> bool {
+    matches!(
+        code,
+        101 | 102
+            | 103
+            | 104
+            | 105
+            | 106
+            | 107
+            | 108
+            | 109
+            | 111
+            | 114
+            | 115
+            | 152
+            | 153
+            | META_154
+            | META_155
+            | META_156
+            | META_157
+            | META_158
+            | META_159_MCC
+            | META_160
+            | META_162
+            | META_165_BOOT
+            | META_166_MNC
+            | META_167_MCC
+            | META_171
+            | BOOT_ID
+            | META_200
+            | META_222
+            | META_223
+            | FEATURE_HASH
+            | META_227
+            | META_301
+            | META_302
+            | META_303
+            | META_601
+    )
+}
 
 /// Placeholder name kept for readability in older notes: the token the
 /// public API returns (`PglSSManager.getToken`) is produced inside
@@ -215,6 +300,16 @@ mod tests {
         assert!(is_native_code(FEATURE_HASH));
         assert!(!is_native_code(120));
         assert!(!is_native_code(999));
+    }
+
+    #[test]
+    fn native_dispatch_set() {
+        assert!(native_dispatch_tested(BOOT_ID));
+        assert!(native_dispatch_tested(META_301));
+        assert!(native_dispatch_tested(META_601));
+        // Java-called but with no native branch in this build.
+        assert!(!native_dispatch_tested(110));
+        assert!(!native_dispatch_tested(120));
     }
 
     #[test]

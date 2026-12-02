@@ -2,8 +2,8 @@
 name = "file-lock-pgl-rs"
 version = "1.0.0"
 edition = "2021"
-rust-version = "1.74"
-description = "Pure-Rust, zero-dependency port of ByteDance Pangle's libfile_lock_pgl.so (GeckoX FileLock): POSIX fcntl byte-range file locking, modelled in safe std Rust with the original's operations and semantics (see README for the exact model and its limits)."
+rust-version = "1.89"
+description = "Pure-Rust, zero-dependency port of ByteDance Pangle's libfile_lock_pgl.so (GeckoX FileLock): POSIX fcntl byte-range file locking, modelled in safe std Rust with the original's operations and semantics, plus a flock-style inter-process whole-file lock built on std File locking (Rust 1.89+) (see README for the exact models and their limits)."
 license = "MIT OR Apache-2.0"
 keywords = ["file-lock", "fcntl", "flock", "geckox", "pangle"]
 categories = ["filesystem"]

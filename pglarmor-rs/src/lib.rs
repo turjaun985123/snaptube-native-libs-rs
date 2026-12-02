@@ -31,13 +31,21 @@
 //!
 //! ## What is explicitly NOT implemented
 //!
-//! The two core transforms behind op codes 1010 / 1011 (internal functions
-//! at `0x35a8` and `0x3ea8`) are protected by control-flow flattening with
-//! opaque predicates and encoded data tables, and could not be recovered
-//! by static analysis. They are **never faked**: [`bc`] returns
-//! [`BcError::UnsupportedCoreTransform`] for both op codes. The gzip stage
-//! of the Java string pipeline is likewise out of scope (it is plain
-//! `java.util.zip` on the Java side, and this crate is zero-dependency).
+//! The two core transforms behind op codes 1010 / 1011 (entry stubs at
+//! `0x35a8` and `0x3ea8`) run as programs on a custom bytecode VM
+//! (interpreter at `0x4460`). The native cryptographic core those
+//! programs call — a TEA-variant CBC layer with a sample-table
+//! post-XOR and a 32-byte key/IV trailer (helper at `0x3720`), plus
+//! AES-CTR and a repeating-XOR helper — was recovered in full by a
+//! second RE pass (see §4b of the crate README), but the VM-bytecode
+//! composition that wires the helpers into `bc` (call order,
+//! padding, AES placement, decrypt-side TEA inversion) is
+//! definitively not recoverable by static analysis, for the
+//! itemised reasons in README §4b.4. The transforms are **never
+//! faked**: [`bc`] returns [`BcError::UnsupportedCoreTransform`]
+//! for both op codes. The gzip stage of the Java string pipeline is
+//! likewise out of scope (it is plain `java.util.zip` on the Java
+//! side, and this crate is zero-dependency).
 //!
 //! Verification status: **UNVERIFIED — awaiting CI.** The tests shipped
 //! with this crate were written but not run locally.
@@ -102,9 +110,10 @@ pub enum BcError {
     /// case without touching the input; the Java wrapper maps a null
     /// result to [`ENCRYPT_FAILED`] / [`DECRYPT_FAILED`].
     UnknownOpCode(i32),
-    /// The op code is valid, but the obfuscated native core transform
-    /// behind it was not recovered by static analysis and is not
-    /// reimplemented. `op` is the op code that was requested.
+    /// The op code is valid, but the VM-bytecode composition behind
+    /// it was not recovered by static analysis (the native helpers
+    /// it calls were recovered — see README §4b) and the transform
+    /// is not reimplemented. `op` is the op code that was requested.
     UnsupportedCoreTransform { op: i32 },
 }
 
@@ -138,8 +147,9 @@ impl std::error::Error for BcError {}
 ///   same calling convention.
 /// * any other code → the original returns `null`.
 ///
-/// Both transforms are obfuscated in the original binary (see the crate
-/// README), so for the two valid op codes this function returns
+/// Both transforms are bytecode VM programs in the original binary
+/// whose composition was not recovered (see the crate README, §4b),
+/// so for the two valid op codes this function returns
 /// [`BcError::UnsupportedCoreTransform`] rather than fabricating output.
 /// The native wrappers also return `null` for a null input array; that
 /// case cannot be expressed with a Rust slice and is handled one level

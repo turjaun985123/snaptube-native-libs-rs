@@ -244,7 +244,25 @@ zero dependencies):
   - justify-content: flex-start / center / flex-end / space-between /
     space-around / space-evenly;
   - align-items / align-self: flex-start / center / flex-end /
-    stretch (baseline falls back to flex-start — see below);
+    stretch, and baseline (row containers: items align on the
+    largest per-node baseline in the line);
+  - flex-wrap: `wrap` / `wrap-reverse` line breaking into multiple
+    flex lines, per-line flex grow/shrink and justify-content,
+    align-content distribution across lines (flex-start / center /
+    flex-end / stretch / space-between / space-around /
+    space-evenly), and cross-gap (`row-gap` / `column-gap`) between
+    lines. `wrap-reverse` stacks lines from the cross-end side by
+    mirroring each item's cross position in the content box;
+  - measure callbacks (`Node::set_measure_func` / `Node::measured`,
+    mirroring `YGNodeSetMeasureFunc`): a leaf with no in-flow
+    children is sized by a closure receiving per-axis
+    `MeasureMode`s (undefined / exactly / at-most, the binary's
+    `YGMeasureMode` table) and returning a content-box
+    `MeasureSize`; the engine enforces the modes on the result
+    (exactly takes the offered size, at-most clamps to it);
+  - baseline callbacks (`Node::set_baseline_func`, mirroring
+    `YGNodeSetBaselineFunc`) and explicit per-node baselines
+    (`Node::baseline`), falling back to the node's bottom edge;
   - gap (row/column, point/percent);
   - width/height/min/max in point/percent, min/max clamping
     (`boundAxis` equivalent), aspect-ratio derivation;
@@ -262,8 +280,9 @@ zero dependencies):
     root fills the available size when its own size is auto;
   - the `flex` shorthand (`Style::set_flex`) and per-gutter gap
     setter (`Style::set_gap`), mirroring the C functions;
-  - intrinsic leaf sizes (`Node::intrinsic`) as the data a measure
-    callback would supply.
+  - intrinsic leaf sizes (`Node::intrinsic`) as static data in the
+    shape a measure callback would supply (a set measure callback
+    takes precedence over it).
 - **No JSON API.** The native library evidences no JSON surface at
   all, so — per the no-fabrication rule — this port exposes only the
   Rust-native tree API. Any UGen template-JSON → node-tree mapping
@@ -271,14 +290,12 @@ zero dependencies):
 
 ### Explicitly NOT implemented (evidenced in the binary, out of port scope)
 
-- **Flex-wrap line breaking** (`wrap` / `wrap-reverse`, multi-line
-  layout, and align-content distribution across lines) — style values
-  are accepted, layout is single-line (`no-wrap` semantics).
-- **Baseline alignment** (`align: baseline`, reference baselines,
-  baseline callbacks) — falls back to flex-start.
-- **Measure callbacks** (`YGNodeSetMeasureFunc` / Java
-  `YogaNodeJNIBase.measure`) — leaves use a static `intrinsic` size
-  instead of a callback with measure modes (undefined/exactly/at-most).
+- **Reference baselines** (`YGNodeSetIsReferenceBaseline` /
+  `jni_YGNodeIsReferenceBaselineJNI`) — baseline alignment itself is
+  implemented (see §5), but designating a child subtree as the
+  reference-baseline provider for its parent is not; a container's
+  baseline is its own explicit/callback baseline, or its bottom
+  edge.
 - **`display: contents`** flattening — accepted, laid out as `flex`.
 - **Auto margins** (`YGNodeStyleSetMarginAuto`) — auto margins resolve
   to 0 in this port.
@@ -324,6 +341,16 @@ padding under border-box, content-box sizing, absolute positioning
 `display: none`, aspect ratio, max-width clamping, auto root sizing,
 auto container content sizing, enum ordinal/name tables, and edge
 shorthand precedence.
+
+`tests/wrap_baseline_measure_tests.rs` covers the later additions,
+again with hand-computed frames and the arithmetic stated in each
+test: wrapping rows/columns spilling to a second line (with and
+without gaps), per-line justify under wrap, wrap-reverse line
+stacking, align-content space-between / center / stretch, baseline
+rows aligned via explicit baselines and via baseline callbacks,
+baseline-driven auto height, and measure callbacks (fixed size with
+the parent sizing to it, at-most clamping, exactly and undefined
+modes, and the `YGMeasureMode` ordinal table).
 
 **Status: UNVERIFIED — awaiting CI** (written, not run locally; see
 the banner at the top of this file).

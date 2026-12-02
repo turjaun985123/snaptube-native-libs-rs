@@ -28,15 +28,29 @@
 //!   `external_api_*` C functions, the Crashpad handler command-line
 //!   parser (from the handler's own `--help` text), and the trampoline's
 //!   forwarding plan.
+//! * [`capture`] — the std-only crash recorder: a panic hook that
+//!   writes a crash artifact (report/session model + a minidump-style
+//!   dump in the recovered container and database layout) for every
+//!   Rust panic. This is a Rust-panic *adaptation*, honestly labelled
+//!   in that module: the container and database are the recovered
+//!   format, the trigger and stream payloads are not native Crashpad.
+//! * [`handler`] — the runnable `CrashpadHandlerMain` argument
+//!   behaviour, including both recovered `argc - 1` calling
+//!   conventions (trampoline shift and JNI-shim extraction), plus the
+//!   `crashpad_handler` binary target built on it.
 //!
 //! ## What this crate deliberately does not implement
 //!
 //! The signal-handler / `ptrace` crash-capture machinery of Crashpad
 //! (`install_signal_handler_linker`, `install_signal_handler_java`,
 //! the exception-handler server, the ptrace broker) is **out of scope
-//! for safe Rust** and is represented only as documented API surface in
-//! the README and in [`api`]. This crate never installs a signal
-//! handler, never `ptrace`s a process, and cannot capture a real crash.
+//! for safe Rust** — it needs `unsafe`, and this crate is
+//! `#![forbid(unsafe_code)]`. It is represented only as documented
+//! API surface in the README (see its "Platform boundary" section)
+//! and in [`api`]. This crate never installs a signal handler, never
+//! `ptrace`s a process, and cannot capture a native crash (SIGSEGV,
+//! SIGABRT, …). What it captures instead is Rust panics, via the
+//! safe [`capture`] panic hook.
 //!
 //! ## Verification status
 //!
@@ -45,7 +59,9 @@
 //! were written with the crate and are executed by GitHub Actions.
 
 pub mod api;
+pub mod capture;
 pub mod db;
+pub mod handler;
 pub mod minidump;
 pub mod session;
 pub mod uuid;

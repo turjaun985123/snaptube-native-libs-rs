@@ -15,13 +15,15 @@
 //!   Java `ZstdException` (which carries the numeric error code).
 //!
 //! Codec subset: the encoder emits spec-valid zstd frames made only of
-//! **Raw** and **RLE** blocks; the decoder accepts frames made of Raw and
-//! RLE blocks (plus skippable frames and optional XXH64 content checksums)
-//! and reports [`Error::Unsupported`] for Compressed (FSE/Huffman
-//! entropy-coded) blocks. Dictionary frames are rejected.
+//! **Raw** and **RLE** blocks; the decoder accepts frames made of Raw,
+//! RLE and **Compressed** blocks (FSE/Huffman entropy-coded literals
+//! and sequences, implemented in the `decode` module) plus skippable
+//! frames and optional XXH64 content checksums. Dictionary frames are
+//! rejected.
 
 #![forbid(unsafe_code)]
 
+mod decode;
 pub mod xxh64;
 
 /// zstd frame magic number (`ZSTD_MAGICNUMBER`), verified in the binary:
@@ -621,9 +623,8 @@ pub fn get_dict_id_from_frame(src: &[u8]) -> Result<u32> {
 /// and `Zstd.decompressFrame(byte[])`: decodes every concatenated frame
 /// in `src` (skippable frames are ignored).
 ///
-/// Subset: frames must use no dictionary and consist only of Raw and
-/// RLE blocks. A Compressed (entropy-coded) block yields
-/// [`Error::Unsupported`].
+/// Frames must use no dictionary. Raw, RLE and Compressed
+/// (FSE/Huffman entropy-coded) blocks are all decoded.
 pub fn decompress(src: &[u8]) -> Result<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     let mut pos = 0usize;
@@ -665,6 +666,7 @@ fn decompress_one_frame(src: &[u8], start: usize, out: &mut Vec<u8>) -> Result<u
         out.try_reserve(size as usize)
             .map_err(|_| err(ErrorCode::MemoryAllocation))?;
     }
+    let mut frame_state = decode::FrameState::new();
     loop {
         let s = r.take(3)?;
         let block_header = (s[0] as u32) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16);
@@ -689,9 +691,19 @@ fn decompress_one_frame(src: &[u8], start: usize, out: &mut Vec<u8>) -> Result<u
                 out.resize(out.len() + block_size, byte);
             }
             2 => {
-                return Err(Error::Unsupported(
-                    "Compressed block (FSE/Huffman entropy-coded content)",
-                ));
+                // Compressed block: FSE/Huffman literals + sequences.
+                if block_size > block_limit {
+                    return Err(err(ErrorCode::CorruptionDetected));
+                }
+                let content = r.take(block_size)?;
+                decode::decode_compressed_block(
+                    content,
+                    &mut frame_state,
+                    out,
+                    frame_content_start,
+                    header.window_size,
+                    block_limit,
+                )?;
             }
             _ => return Err(err(ErrorCode::CorruptionDetected)),
         }

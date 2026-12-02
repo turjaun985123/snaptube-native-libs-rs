@@ -34,12 +34,17 @@
 //!
 //! This build of the native library **does** contain AES support
 //! (OpenSSL ARMv8 AES routines, `reKey` / `cryptKey` /
-//! `checkReSetCryptKey` exports). This port does **not** implement AES:
-//! opening a store whose meta file records a non-zero IV fails with
-//! [`Error::EncryptedStore`] instead of silently misreading ciphertext.
+//! `checkReSetCryptKey` exports), and this port implements it:
+//! **AES-128 in CFB-128 mode** (see [`aes`] for the binary evidence),
+//! key = the raw `cryptKey` bytes truncated / zero-padded to 16,
+//! IV = the 16 bytes at meta offset 12. Open an encrypted store with
+//! [`Mmkv::open_with_crypt_key`]; opening one *without* a key fails
+//! with [`Error::EncryptedStore`], and a wrong key is caught by the
+//! plaintext replay guard as [`Error::WrongCryptKey`].
 
 #![forbid(unsafe_code)]
 
+pub mod aes;
 pub mod crc32;
 pub mod meta;
 pub mod pb;
@@ -77,9 +82,17 @@ pub enum Error {
     /// CRC-32 of the valid data region does not match the meta file:
     /// `expected` is the digest stored in `.crc`, `actual` is computed.
     CrcMismatch { expected: u32, actual: u32 },
-    /// The store records an AES IV in its meta file. This port is
-    /// plaintext-only and refuses to guess at ciphertext.
+    /// The store records an AES IV in its meta file but was opened
+    /// without a crypt key. Use `Mmkv::open_with_crypt_key`.
     EncryptedStore,
+    /// A crypt key was supplied but the decrypted region does not
+    /// parse as an entry log. CFB has no integrity of its own and
+    /// the meta CRC covers the *ciphertext*, so a wrong key passes
+    /// the CRC check; this strict-replay failure is the guard that
+    /// catches it (a genuinely corrupt store opened with the right
+    /// key under `Recovery::Strict` surfaces the same way — use
+    /// `Recovery::Recover` for that case).
+    WrongCryptKey,
     /// A stored payload cannot be decoded as the requested type.
     TypeMismatch { key: String, expected: &'static str },
 }
@@ -93,7 +106,10 @@ impl std::fmt::Display for Error {
                 write!(f, "crc mismatch: meta stores {expected:#010x}, data computes {actual:#010x}")
             }
             Error::EncryptedStore => {
-                write!(f, "store is encrypted (non-zero IV in meta file); this port is plaintext-only")
+                write!(f, "store is encrypted (non-zero IV in meta file); open it with a crypt key")
+            }
+            Error::WrongCryptKey => {
+                write!(f, "decrypted store does not parse; wrong crypt key (or corrupt store)")
             }
             Error::TypeMismatch { key, expected } => {
                 write!(f, "value for key {key:?} is not a {expected}")
@@ -194,6 +210,39 @@ fn replay(region: &[u8], strict: bool) -> Result<(BTreeMap<String, Vec<u8>>, usi
 
 /// An open MMKV store. Mirrors the Java `com.tencent.mmkv.MMKV`
 /// instance API for the core types.
+/// Generate a fresh 16-byte IV. The binary fills its IV buffer with
+/// four `rand()` words seeded by `time()` (ELF `0x5fbe4`) — a weak
+/// generator this port deliberately does not copy. Here the seed is
+/// the system clock nanoseconds mixed with the pid and a process-wide
+/// counter, expanded with xorshift64*; uniqueness (what CFB needs
+/// from an IV under one key) is the goal, and the all-zero vector is
+/// avoided because zero is this format's "plaintext" marker.
+fn generate_iv() -> [u8; 16] {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut state = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ COUNTER.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        ^ 0xA076_1D64_78BD_642F;
+    let mut iv = [0u8; 16];
+    for chunk in iv.chunks_mut(8) {
+        // xorshift64*
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        let out = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+        chunk.copy_from_slice(&out.to_le_bytes()[..chunk.len()]);
+    }
+    if iv.iter().all(|&b| b == 0) {
+        iv[0] = 1;
+    }
+    iv
+}
+
 #[derive(Debug)]
 pub struct Mmkv {
     mmap_id: String,
@@ -202,9 +251,18 @@ pub struct Mmkv {
     file: File,
     /// Mirror of the valid data region (bytes after the header), kept
     /// so CRCs and appends are O(1)-ish and never re-read the file.
+    /// Always the **plaintext** region: for an encrypted store the
+    /// bytes on disk are its AES-CFB-128 transform under `meta.iv`
+    /// (see `disk_region`).
     region: Vec<u8>,
     map: BTreeMap<String, Vec<u8>>,
     meta: MetaInfo,
+    /// The `cryptKey` string this store was opened / re-keyed with,
+    /// if any (Java `cryptKey()`).
+    crypt_key_str: Option<String>,
+    /// The 16-byte AES key derived from `crypt_key_str`
+    /// (truncated / zero-padded, as the binary's crypter does).
+    aes_key: Option<[u8; 16]>,
 }
 
 impl Mmkv {
@@ -216,12 +274,45 @@ impl Mmkv {
     }
 
     pub fn open_with_recovery(dir: &Path, id: &str, recovery: Recovery) -> Result<Mmkv> {
+        Self::open_inner(dir, id, recovery, None)
+    }
+
+    /// Open a store with a `cryptKey` (Java
+    /// `mmkvWithID(id, mode, cryptKey)`). If the store is encrypted,
+    /// the key decrypts it; if it is still plaintext, encryption is
+    /// adopted — a fresh IV is generated and the file is rewritten
+    /// encrypted, mirroring what the native side does when a store
+    /// is created/opened under a key. An empty key string is treated
+    /// as no key by the native API and is rejected here instead:
+    /// pass `None`-equivalent by using `open`.
+    pub fn open_with_crypt_key(dir: &Path, id: &str, crypt_key: &str) -> Result<Mmkv> {
+        Self::open_with_crypt_key_and_recovery(dir, id, crypt_key, Recovery::Strict)
+    }
+
+    pub fn open_with_crypt_key_and_recovery(
+        dir: &Path,
+        id: &str,
+        crypt_key: &str,
+        recovery: Recovery,
+    ) -> Result<Mmkv> {
+        if crypt_key.is_empty() {
+            return Err(Error::Malformed("crypt key must not be empty"));
+        }
+        Self::open_inner(dir, id, recovery, Some(crypt_key.to_string()))
+    }
+
+    fn open_inner(
+        dir: &Path,
+        id: &str,
+        recovery: Recovery,
+        crypt_key: Option<String>,
+    ) -> Result<Mmkv> {
         std::fs::create_dir_all(dir)?;
         let data_path = dir.join(id);
         let mut meta_os = data_path.clone().into_os_string();
         meta_os.push(".crc");
         let meta_path = PathBuf::from(meta_os);
-        Self::open_paths(id.to_string(), data_path, meta_path, recovery)
+        Self::open_paths(id.to_string(), data_path, meta_path, recovery, crypt_key)
     }
 
     /// The default store (`getDefaultMMKV`): id `mmkv.default` —
@@ -235,7 +326,9 @@ impl Mmkv {
         data_path: PathBuf,
         meta_path: PathBuf,
         recovery: Recovery,
+        crypt_key: Option<String>,
     ) -> Result<Mmkv> {
+        let aes_key = crypt_key.as_deref().map(aes::crypt_key_bytes);
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -260,6 +353,12 @@ impl Mmkv {
             if recovery == Recovery::Strict && !raw.is_empty() {
                 return Err(Error::Malformed("data file shorter than the 4-byte header"));
             }
+            let mut meta = MetaInfo::default();
+            if aes_key.is_some() {
+                // A brand-new store created under a key starts
+                // encrypted, with a fresh IV.
+                meta.iv = generate_iv();
+            }
             let mut store = Mmkv {
                 mmap_id,
                 data_path,
@@ -267,7 +366,9 @@ impl Mmkv {
                 file,
                 region: Vec::new(),
                 map: BTreeMap::new(),
-                meta: MetaInfo::default(),
+                meta,
+                crypt_key_str: crypt_key,
+                aes_key,
             };
             store.rewrite_file()?;
             return Ok(store);
@@ -275,10 +376,9 @@ impl Mmkv {
 
         let header_size = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
 
-        if let Some(m) = &meta_disk {
-            if m.has_iv() {
-                return Err(Error::EncryptedStore);
-            }
+        let encrypted = meta_disk.as_ref().map(MetaInfo::has_iv).unwrap_or(false);
+        if encrypted && aes_key.is_none() {
+            return Err(Error::EncryptedStore);
         }
 
         // The meta file is authoritative for the actual size when it
@@ -303,6 +403,13 @@ impl Mmkv {
                         });
                     }
                     Recovery::Discard => {
+                        // Start empty, but stay in the store's
+                        // encryption state: an encrypted store opened
+                        // with its key keeps that key and its IV.
+                        let mut meta = MetaInfo::default();
+                        if aes_key.is_some() {
+                            meta.iv = m.iv;
+                        }
                         let mut store = Mmkv {
                             mmap_id,
                             data_path,
@@ -310,7 +417,9 @@ impl Mmkv {
                             file,
                             region: Vec::new(),
                             map: BTreeMap::new(),
-                            meta: MetaInfo::default(),
+                            meta,
+                            crypt_key_str: crypt_key,
+                            aes_key,
                         };
                         store.rewrite_file()?;
                         return Ok(store);
@@ -323,22 +432,52 @@ impl Mmkv {
             }
         }
 
+        // The CRC above covers the bytes as stored — for an
+        // encrypted store that is the ciphertext, exactly as the
+        // binary's `checkFileCRCValid` computes it over the mmap'd
+        // file. Decryption happens only now, on the valid region.
+        let mut plain_region = region_slice.to_vec();
+        if encrypted {
+            if let (Some(k), Some(m)) = (&aes_key, &meta_disk) {
+                aes::cfb128_decrypt(k, &m.iv, &mut plain_region);
+            }
+        }
+
         let strict = recovery == Recovery::Strict;
-        let (map, consumed) = replay(region_slice, strict)?;
+        let (map, consumed) = match replay(&plain_region, strict) {
+            Ok(v) => v,
+            Err(e) => {
+                if strict && encrypted {
+                    // The ciphertext CRC passed, so unparseable
+                    // plaintext means the key is (almost surely)
+                    // wrong — CFB itself cannot tell us.
+                    return Err(Error::WrongCryptKey);
+                }
+                return Err(e);
+            }
+        };
         let truncated = consumed != effective;
 
         let mut meta = meta_disk.unwrap_or_default();
         meta.version = meta::META_VERSION;
+        let adopt_encryption = aes_key.is_some() && !encrypted;
+        if adopt_encryption {
+            // Plaintext store opened under a key: take on encryption
+            // with a fresh IV; the rewrite below persists it.
+            meta.iv = generate_iv();
+        }
         let mut store = Mmkv {
             mmap_id,
             data_path,
             meta_path,
             file,
-            region: region_slice[..consumed].to_vec(),
+            region: plain_region[..consumed].to_vec(),
             map,
             meta,
+            crypt_key_str: crypt_key,
+            aes_key,
         };
-        if truncated || recovery == Recovery::Recover {
+        if truncated || recovery == Recovery::Recover || adopt_encryption {
             // Persist the recovered prefix so the next open is clean.
             store.meta.sequence = store.meta.sequence.wrapping_add(1);
             store.rewrite_file()?;
@@ -351,8 +490,20 @@ impl Mmkv {
 
     // -- internal persistence helpers ---------------------------------
 
+    /// The region as it belongs on disk: the plaintext region
+    /// itself, or its AES-CFB-128 transform under the meta IV when
+    /// this store is encrypted. The meta CRC is computed over these
+    /// bytes (the binary CRCs the mmap'd — i.e. stored — bytes).
+    fn disk_region(&self) -> Vec<u8> {
+        let mut out = self.region.clone();
+        if let Some(k) = &self.aes_key {
+            aes::cfb128_encrypt(k, &self.meta.iv, &mut out);
+        }
+        out
+    }
+
     fn refresh_meta(&mut self) {
-        self.meta.crc_digest = crc32::crc32(&self.region);
+        self.meta.crc_digest = crc32::crc32(&self.disk_region());
         self.meta.actual_size = self.region.len() as u32;
         self.meta.last_actual_size = self.region.len() as u32;
         self.meta.last_crc_digest = self.meta.crc_digest;
@@ -368,10 +519,11 @@ impl Mmkv {
     /// (creation, recovery, clear and compaction all funnel here —
     /// the native side calls this a "full write-back").
     fn rewrite_file(&mut self) -> Result<()> {
+        let disk = self.disk_region();
         self.file.seek(SeekFrom::Start(0))?;
         self.file
             .write_all(&(self.region.len() as u32).to_le_bytes())?;
-        self.file.write_all(&self.region)?;
+        self.file.write_all(&disk)?;
         self.file.set_len((HEADER_SIZE + self.region.len()) as u64)?;
         self.file.sync_all()?;
         self.refresh_meta();
@@ -381,9 +533,25 @@ impl Mmkv {
 
     fn append(&mut self, key: &str, payload: &[u8]) -> Result<()> {
         let entry = encode_entry(key, payload);
+        // On disk the entry is the continuation of the region's CFB
+        // stream: run the stream over the existing plaintext first
+        // (discarding the output) so the appended bytes land at the
+        // right stream position, exactly as the binary's crypter
+        // state carries across appends within a session.
+        let disk_entry = match &self.aes_key {
+            Some(k) => {
+                let mut stream = aes::Cfb128::new(k, &self.meta.iv);
+                let mut scratch = self.region.clone();
+                stream.encrypt(&mut scratch);
+                let mut enc = entry.clone();
+                stream.encrypt(&mut enc);
+                enc
+            }
+            None => entry.clone(),
+        };
         let offset = (HEADER_SIZE + self.region.len()) as u64;
         self.file.seek(SeekFrom::Start(offset))?;
-        self.file.write_all(&entry)?;
+        self.file.write_all(&disk_entry)?;
         self.region.extend_from_slice(&entry);
         // Keep the header current on every mutation.
         self.file.seek(SeekFrom::Start(0))?;
@@ -690,9 +858,57 @@ impl Mmkv {
         self.write_meta()
     }
 
-    /// Validate the current in-memory region against the meta digest.
+    /// Validate the current in-memory region against the meta digest
+    /// (over the stored — possibly encrypted — representation).
     pub fn check_crc(&self) -> bool {
-        crc32::crc32(&self.region) == self.meta.crc_digest
+        crc32::crc32(&self.disk_region()) == self.meta.crc_digest
+    }
+
+    // -- encryption (Java: cryptKey, reKey, isEncryptionEnabled) -------
+
+    /// The crypt key this store is bound to, if any (Java `cryptKey()`).
+    pub fn crypt_key(&self) -> Option<&str> {
+        self.crypt_key_str.as_deref()
+    }
+
+    /// Java `isEncryptionEnabled()`.
+    pub fn is_encryption_enabled(&self) -> bool {
+        self.aes_key.is_some()
+    }
+
+    /// Java `reKey`: re-encrypt the whole store under a new key, or
+    /// decrypt it back to plaintext with `None`. A fresh IV is
+    /// generated whenever a key is set (the binary likewise writes a
+    /// new vector into the meta file on re-key — its IV filler at
+    /// ELF `0x5fbe4` draws four `rand()` words; this port uses a
+    /// clock/pid-seeded generator instead, see `generate_iv`).
+    /// Returns `true`, mirroring the native `reKey` boolean.
+    pub fn re_key(&mut self, new_key: Option<&str>) -> Result<bool> {
+        match new_key {
+            Some(k) if !k.is_empty() => {
+                self.aes_key = Some(aes::crypt_key_bytes(k));
+                self.crypt_key_str = Some(k.to_string());
+                self.meta.iv = generate_iv();
+            }
+            Some(_) => return Err(Error::Malformed("crypt key must not be empty")),
+            None => {
+                self.aes_key = None;
+                self.crypt_key_str = None;
+                self.meta.iv = [0u8; 16];
+            }
+        }
+        self.meta.sequence = self.meta.sequence.wrapping_add(1);
+        self.rewrite_file()?;
+        Ok(true)
+    }
+
+    /// Java `checkReSetCryptKey`: keep the current key if it already
+    /// equals `key`, otherwise re-key to it.
+    pub fn check_re_set_crypt_key(&mut self, key: &str) -> Result<bool> {
+        if self.crypt_key() == Some(key) {
+            return Ok(true);
+        }
+        self.re_key(Some(key))
     }
 }
 
