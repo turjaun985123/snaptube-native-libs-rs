@@ -84,6 +84,10 @@ recovered from evidence is stated as such in the README — never guessed.
 
 ## Closed-items ledger (final-closure wave, 2026-12-02) — zero open items
 
+Final-closure crates CI: run **46841712645** (this ledger's push) —
+verdict recorded in the commit history; the confirmation re-run
+follows the project pattern of a second consecutive SUCCESS.
+
 - **nms opcode 224 — IMPLEMENTED.** The nested cipher was transcribed
   instruction-by-instruction and the earlier "TEA-family" label was
   **wrong**: `FUN_0012a380` is the **AES key expansion** (128/192/256 →
