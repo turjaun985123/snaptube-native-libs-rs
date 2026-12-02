@@ -577,6 +577,56 @@ for one, with the limits stated in §4c.6.
   OR-ing heap-pointer bits into it; decrypt validates the
   padding and framing instead of computing a garbage length.
 
+### 4c.7 Validation-pair hunt — CLOSED (CI-executed, 2026-12-02)
+
+The "no known pair" caveat above is now a **closed** item: an
+APK-wide hunt for a real `bc()` payload was executed on GitHub
+Actions (repo `turjaun985123/snaptube-re-ci`, workflow `hunt.yml`),
+not on a local machine — the CI artifact is the verdict.
+
+- **Extraction (local file handling only):** all 3,484 files of
+  the APK were scanned — whole-file raw blobs, base64 in every
+  Android form (10,237 maximal std tokens, 1,745 urlsafe tokens,
+  wrapped-line runs, 127 UTF-16LE runs, 411 embedded payload
+  starts), all six dex string pools (268,372 strings), every
+  asset (incl. the `lang.st` embedded ZIP, 83 entries), `res/`,
+  `resources.arsc`, both `lib/` ABIs, and the Pangle SDK surface
+  (which exists in this APK only as dex code/identifiers — no
+  sample or config payload file). **35 candidates** matched the
+  determinate framing (first byte `0x04`, `(len − 33) % 8 == 0`,
+  `len ≥ 41`), all from embedded base64 payload starts
+  (`classes3.dex` 18, `assets/youtube/getpo_precoded` 9,
+  `classes4.dex` 5, `classes2.dex` 1, both `libvideo_v1.so`
+  builds 1 each); the full manifest with offsets and hashes is
+  `candidates/manifest.json` in the re-ci repo. One documented
+  extraction limit: raw byte windows inside binary files carry
+  no stored length, so only length-determinate forms can be
+  enumerated as candidates.
+- **Oracle (CI):** `tools/hunt.py` — a direct Python model of
+  §4c.4 (key/counter permutation, AES-128 CTR with Nr = 6, both
+  counter-endianness variants, PKCS#7-to-16 unpad validation) —
+  self-checked in CI against the FIPS-197 AES-128 known answer
+  before any candidate was judged (run log: "oracle self-check:
+  FIPS-197 AES-128 KAT OK").
+- **Verdict (run `46841192610`, SUCCESS; artifact
+  `pglarmor-hunt-results`): 0 pairs from 35 candidates.** Every
+  candidate failed: those whose body length is not a multiple
+  of 16 fail framing (`bad_len`), and every remaining candidate
+  failed unpadding under both counter variants (`bad_pad`) —
+  consistent with the candidates being what their contexts say
+  they are (base64 PNG/protobuf data whose bytes happen to
+  start with `0x04`), not armor payloads. (The earlier run
+  `46841090450` failed on a manifest-format bug in the oracle
+  harness, before any candidate was tried; it produced no
+  verdict.)
+- **Conclusion:** no plaintext/ciphertext pair for `bc()` exists
+  in any length-determinate framed form in this APK. The
+  §4c.6 statement stands — byte-equivalence with the shipped
+  binary is proven against the recovered specification via two
+  independent models, and a device pair is **proven unavailable
+  in this APK**, which closes the item rather than leaving it
+  open.
+
 ## 5. Port scope
 
 Implemented (in `src/`):

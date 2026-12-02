@@ -207,3 +207,30 @@ known-answer tests for the cipher (§1d); (b) its wyhash
 matches the emulator's traced seed and hash values (§3);
 (c) its key expansion is written in the disassembly's BE-word
 form and cross-checked line-by-line against §1a.
+
+## 6. CI corroboration (final-closure wave, 2026-12-02)
+
+Per the user's method ruling, the transcription above was
+re-verified against targeted REA/Ghidra decompiles produced on
+GitHub Actions — snaptube-re-ci run **46840882691** (SUCCESS,
+all matrix jobs), artifact `re-libnms`, files
+`decompile-12a380.json` and `decompile-12ae68.json`:
+
+- `FUN_0012a380`: the CI pseudocode shows the same three-way
+  key-size dispatch verbatim — `param_3 == 0x80` → Nk 4, total
+  `0x2c` (44 words); `== 0x100` → Nk 8, total `0x3c` (60), with
+  the 256-only flag byte set; `== 0xc0` → Nk 6, total `0x34`
+  (52) — the byte-swap (`rev`) initial load, RotWord as
+  `x >> 0x18 | x << 8` into `FUN_0012a324` (SubWord), Rcon XOR
+  from `DAT_0010e750[(i-1)/Nk]`, and the `Nk==8 && i%Nk==4`
+  SubWord-only branch gated on that flag. No discrepancies.
+- `FUN_0012ae68` (Ghidra: `UndefinedFunction_0012ae68`): the CI
+  pseudocode confirms the CBC driver independently of the
+  Capstone transcription — the `(len & 0xf) == 0` gate, the
+  16-byte IV copy from the last parameter, and the per-block
+  XOR against the chain buffer before encryption. No
+  discrepancies.
+
+The targeted decompiles for the whole cipher cluster
+(12a324/12a4f4/12a5c8/12a754/12a97c), the pad helper (12b0d4)
+and the wyhash seed function (135d40) are in the same artifact.
