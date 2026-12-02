@@ -16,7 +16,9 @@
 //! (same day) recovered the protobuf-style sub-parser behind
 //! opcodes 223/302 ([`proto`]) and pinned the runtime inputs of
 //! the bitmask collectors 154/156/162; opcode 224's VM-bytecode
-//! composition remains documented-but-unimplemented in the README.
+//! composition was lifted by the model emulator and its nested
+//! cipher layer transcribed as AES-256-CBC — see [`feature224`],
+//! implemented behind injectable device inputs.
 //!
 //! ```text
 //! private static native Object com.pgl.ssdk.ces.a.meta(int code,
@@ -52,6 +54,7 @@ pub mod base64;
 pub mod codes;
 pub mod config;
 pub mod endpoint;
+pub mod feature224;
 pub mod manager;
 pub mod proto;
 pub mod recovered;
@@ -101,6 +104,10 @@ pub enum MetaValue {
     StrList(Vec<String>),
     /// Java `Map<String, Object>` (used by `getFeatureHash`).
     Map(BTreeMap<String, MetaValue>),
+    /// Java `Object[]` — the shape the native opcode-224 program
+    /// actually receives (`[String, byte[]]`, read back with
+    /// `GetObjectArrayElement`; see [`feature224`]).
+    ObjectArray(Vec<MetaValue>),
 }
 
 impl From<&str> for MetaValue {

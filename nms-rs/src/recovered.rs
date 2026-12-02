@@ -34,10 +34,11 @@
 //! (see [`INTEGRITY_EXPECTED_154`], [`unlocked_boot_156`],
 //! [`env_check_bitmask_162`]) and are implemented behind injectable
 //! input seams, like the boot-id path seam for `172`. Opcode `224`
-//! remains unimplemented: its core `FUN_0012b4f4` is a threaded-code
-//! VM interpreter (handler = `table[word & 0x3f] − 0x3C4AE`, the
-//! pglarmor scheme) running an encoded bytecode program at ELF
-//! `0x10410`, whose composition was not lifted — see the README.
+//! is implemented in [`crate::feature224`] behind the same kind of
+//! seam ([`crate::feature224::DeviceInputs`]): its composition was
+//! lifted by the VM emulator in `notes/`, and its nested cipher
+//! layer turned out to be standard AES-256-CBC — see the README
+//! and `notes/opcode224.md`.
 
 use std::path::PathBuf;
 
@@ -330,6 +331,13 @@ pub struct RecoveredBackend {
     /// Source path for opcode 172; defaults to [`BOOT_ID_PATH`].
     /// (A test seam — the native path is fixed.)
     boot_id_path: PathBuf,
+    /// Opcode 224's device-only inputs (a test seam — on a real
+    /// device these come from the Java `njss(0, null)` callback,
+    /// the syscall-402 device-state buffer, and the native
+    /// entry-table key material; see [`crate::feature224`]).
+    /// `None` until supplied, in which case 224 returns `null`,
+    /// as it must when those inputs do not exist.
+    device_inputs: Option<crate::feature224::DeviceInputs>,
 }
 
 impl Default for RecoveredBackend {
@@ -364,6 +372,7 @@ impl Default for RecoveredBackend {
             env_inputs: EnvCheckInputs::default(),
             env_mask_cache: None,
             boot_id_path: PathBuf::from(BOOT_ID_PATH),
+            device_inputs: None,
         }
     }
 }
@@ -573,6 +582,38 @@ impl RecoveredBackend {
         self.boot_id_path = path.into();
     }
 
+    /// Supply opcode 224's device-only inputs (see
+    /// [`crate::feature224::DeviceInputs`]). Without them, opcode
+    /// 224 returns `null` — the crate cannot conjure the Java
+    /// `njss(0, null)` result or the syscall-402 device-state
+    /// buffer.
+    pub fn set_device_inputs(&mut self, inputs: crate::feature224::DeviceInputs) {
+        self.device_inputs = Some(inputs);
+    }
+
+    /// Opcode 224 (`FUN_001359fc` + nested program at ELF
+    /// `0xF0E0`): the feature hash — see [`crate::feature224`].
+    /// The native argument is an `Object[]` of `[String, byte[]]`;
+    /// any other shape, or missing device inputs, returns `null`.
+    fn opcode_224(&self, arg: Option<&MetaValue>) -> Option<MetaValue> {
+        let device = self.device_inputs.as_ref()?;
+        let (input, payload) = match arg {
+            Some(MetaValue::ObjectArray(elems)) if elems.len() == 2 => {
+                match (&elems[0], &elems[1]) {
+                    (MetaValue::Str(s), MetaValue::Bytes(b)) => (s, b),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        Some(MetaValue::Str(crate::feature224::feature_hash_224(
+            input,
+            payload,
+            &self.integrity_slots,
+            device,
+        )))
+    }
+
     /// Opcode 172 (`FUN_0011dfb8`): read up to 36 bytes of the
     /// boot-id file into a zeroed buffer; empty/unreadable → `None`.
     fn read_boot_id(&self) -> Option<MetaValue> {
@@ -759,9 +800,13 @@ impl NativeBackend for RecoveredBackend {
             // 303 (FUN_00128fa8): the cached token string, or null
             // when the cache is empty and the on-disk load fails.
             codes::META_303 => self.token_cache.clone().map(MetaValue::Str),
+            // 224: the feature hash (see crate::feature224). Null
+            // until device inputs are supplied via
+            // set_device_inputs.
+            codes::FEATURE_HASH => self.opcode_224(arg),
             // Everything else: either not dispatched natively
             // (110, …) or not evidence-backed/portable (155, 157,
-            // 158, 160, 200, 222, 224, 227, 301, 601, …) —
+            // 158, 160, 200, 222, 227, 301, 601, …) —
             // returns null, as documented in the README.
             _ => None,
         }
@@ -978,6 +1023,35 @@ mod tests {
             None
         );
         assert_eq!(b.meta(codes::META_302, Some(&s("x"))), None);
+    }
+
+    #[test]
+    fn opcode_224_feature_hash_dispatch() {
+        let mut b = RecoveredBackend::new();
+        let arg = MetaValue::ObjectArray(vec![s("feature-hash-seed"), MetaValue::Bytes(vec![1, 2, 3, 4])]);
+        // No device inputs supplied: null (the crate cannot
+        // conjure them).
+        assert_eq!(b.meta(codes::FEATURE_HASH, Some(&arg)), None);
+        let mut kiv = [0u8; 48];
+        for (i, byte) in kiv.iter_mut().enumerate() {
+            *byte = i as u8;
+        }
+        b.set_device_inputs(crate::feature224::DeviceInputs {
+            key_iv: kiv,
+            ..crate::feature224::DeviceInputs::default()
+        });
+        // Same vector as feature224::tests::feature_hash_224_vectors
+        // VEC0 (fresh integrity slots → bitmask 0).
+        assert_eq!(
+            b.meta(codes::FEATURE_HASH, Some(&arg)),
+            Some(MetaValue::Str(
+                "AwA3XSGQcdezZucIDA1oOgMi0cx3sGdkFhdFpgdnCdUOOGvtCi7ZsbVoZJSfyUWtxw+Jgokf9F6CoLuQVL9EYEvwxeDygKa59BokMXUrbUkmuk7+e/7KEhTVz/8yBVij3Dc="
+                    .to_string()
+            ))
+        );
+        // Wrong argument shape → null.
+        assert_eq!(b.meta(codes::FEATURE_HASH, Some(&s("x"))), None);
+        assert_eq!(b.meta(codes::FEATURE_HASH, None), None);
     }
 
     #[test]
