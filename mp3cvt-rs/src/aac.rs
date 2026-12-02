@@ -444,7 +444,7 @@ impl Channel {
                                             ));
                                         }
                                     }
-                                    vals[j] = (1i64 << (nn + 4)) + br.bits(nn + 4)? as i64;
+                                    vals[j] = (1i64 << (nn + 4)) + br.bits((nn + 4) as usize)? as i64;
                                 }
                                 if signs[j] {
                                     vals[j] = -vals[j];
