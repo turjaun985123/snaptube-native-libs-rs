@@ -353,7 +353,7 @@ impl Mmkv {
 
     fn refresh_meta(&mut self) {
         self.meta.crc_digest = crc32::crc32(&self.region);
-        self.meta.actual_size = self.region.len() as u64;
+        self.meta.actual_size = self.region.len() as u32;
         self.meta.last_actual_size = self.region.len() as u32;
         self.meta.last_crc_digest = self.meta.crc_digest;
     }

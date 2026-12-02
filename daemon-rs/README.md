@@ -42,7 +42,7 @@ neither library was executed.
 | SONAME | `libdaemon_api20.so` | `libdaemon_api21.so` |
 | `.text` | vaddr `0x1314`, 0x9a8 B | vaddr `0x127c`, 0x818 B |
 | `.rodata` | vaddr `0xdd8`, 0x1d1 B | vaddr `0xcd8`, 0x22e B |
-| dynsym entries | 39 (29 imports + 9 exports + null) | 35 (24 imports + 10 exports + null) |
+| dynsym entries | 39 (29 imports + 9 exports + null) | 35 (23 imports + 11 exports + null) |
 
 32-bit siblings also ship in the APK (`lib/armeabi-v7a/`, ELF32 ARM,
 7,508 B / 6,984 B) with the same export sets (spot-checked for

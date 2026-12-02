@@ -2,7 +2,7 @@
 //! # mp3cvt-rs
 //!
 //! A pure-Rust, zero-dependency port of SnapTube's **`libmp3cvt.so`**
-//! (699,864 bytes, arm64, from SnapTube 7.58.1) — the native library
+//! (699,864 bytes, arm64, from SnapTube 7.69.1) — the native library
 //! behind `com.snaptube.taskManager.M4a2Mp3Task` and
 //! `com.snaptube.taskManager.M4ANativeLib`.
 //!
@@ -67,7 +67,7 @@ pub fn read_m4a_metadata(path: &Path) -> CvtResult<Vec<(String, MetaValue)>> {
 /// Mirror of `M4ANativeLib.readM4aLyrics`'s data half: the `©lyr`
 /// metadata item as text, if the file carries one.
 ///
-/// Note: in the 7.58.1 DEX, no `native` method declaration matching
+/// Note: in the 7.69.1 DEX, no `native` method declaration matching
 /// the `readM4aLyrics` / `writeM4aLyrics` JNI exports was found (see
 /// README) — the exports exist in the `.so`, the declarations do not
 /// appear in `classes5.dex`. Lyrics in practice ride inside the

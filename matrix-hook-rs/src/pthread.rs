@@ -44,16 +44,27 @@
 //!   `Matrix.ThreadStackShinker` [sic]) before calling the original
 //!   `pthread_create` through the cached pointer.
 //! * The shrink adjustment's decision chain, verbatim from its log
-//!   strings:
-//!   1. creator SO matches an ignored-creator pattern →
+//!   strings (REA/Ghidra re-audit 2026-12-02, helper @ `0x1018`):
+//!   0. the attr is NULL → `attr is null, skip adjusting.`
+//!   1. creator SO ends with the hardcoded suffix `/libhwui.so` →
+//!      `Inside libhwui.so, skip adjusting.` (checked **before** the
+//!      pattern loop; it is not a regex pattern)
+//!   2. creator SO matches an ignored-creator pattern →
 //!      `Thread in %s was ignored according to ignored creator so patterns.`
-//!   2. `pthread_attr_getstacksize` fails →
+//!   3. `pthread_attr_getstacksize` fails →
 //!      `Fail to call pthread_attr_getstacksize, ret: %d`
-//!   3. stack size ≠ the default native stack size →
+//!   4. stack size is neither the default native stack size nor the
+//!      extra accepted constant `0x104000` →
 //!      `Stack size is not equal to default native stack size (%u != %u), give up adjusting.`
-//!   4. `size / 2 < PTHREAD_STACK_MIN` →
+//!      (The default itself is lazily measured from a fresh attr,
+//!      with hardcoded fallback `0xfc000` if that reads 0 — see
+//!      [`resolve_default_stack_size`].)
+//!   5. `size >> 14 == 0` (the binary's hardcoded too-small test;
+//!      the value its log passes as `PTHREAD_STACK_MIN` is `0x2000`
+//!      = 8192, *not* bionic's 16384) →
 //!      `Stack size is too small to reduce (%u / 2 < %u (PTHREAD_STACK_MIN)), give up adjusting.`
-//!   5. otherwise halve it with `pthread_attr_setstacksize` →
+//!   6. otherwise halve it (`size >> 1`) with
+//!      `pthread_attr_setstacksize` →
 //!      `Succesfully shrink thread stack size from %u to %u.` [sic]
 //!
 //! This module models all of that as data and pure decisions. It
@@ -100,7 +111,10 @@ pub const DEFAULT_IGNORED_CREATOR_PATTERNS: [&str; 20] = [
     ".*libm\\.so$",
     ".*libc\\+\\+\\.so$",
     ".*libc\\+\\+_shared\\.so$",
-    ".*libstdc\\+\\+\\.so\\.so$",
+    // Binary `.rodata` bytes are `.*libstdc\+\+.so\.so$`: the dot
+    // before the first `so` is UNESCAPED (REA audit NEW-3). It still
+    // matches the literal `.` in `libstdc++.so.so`.
+    ".*libstdc\\+\\+.so\\.so$",
     ".*libstlport_shared\\.so$",
     ".*/libwebviewchromium_loader\\.so$",
     ".*/libmatrix-hookcommon\\.so$",
@@ -111,6 +125,48 @@ pub const DEFAULT_IGNORED_CREATOR_PATTERNS: [&str; 20] = [
     ".*/libTcpOptimizer\\.mobiledata\\.samsung\\.so$",
     ".*/libmatrix-traffic\\.so$",
 ];
+
+/// The extra stack size the shrink helper's size gate accepts in
+/// addition to the default: `size == default || size == 0x104000`
+/// (1,064,960). REA audit REFUTED-1.
+pub const ALT_ACCEPTED_STACK_SIZE: usize = 0x104000;
+
+/// Hardcoded fallback for the default stack size: if the lazily
+/// measured fresh-attr size reads 0, the binary uses `0xfc000`
+/// (1,032,192). REA audit REFUTED-1.
+pub const FALLBACK_DEFAULT_STACK_SIZE: usize = 0xfc000;
+
+/// The value the shrink helper's too-small log passes as
+/// `PTHREAD_STACK_MIN`: `0x2000` = 8192 (hardcoded in the binary —
+/// *not* bionic's commonly cited 16384). REA audit REFUTED-2.
+pub const LOGGED_PTHREAD_STACK_MIN: usize = 0x2000;
+
+/// Shift of the binary's hardcoded too-small test: shrinking
+/// proceeds only when `size >> 14 != 0`, i.e. `size >= 16384`.
+/// REA audit REFUTED-2.
+pub const TOO_SMALL_SHIFT: u32 = 14;
+
+/// Smallest stack size the binary will shrink (`1 << 14` = 16384),
+/// implied by [`TOO_SMALL_SHIFT`]. Note this is *not* the value the
+/// too-small log prints (that is [`LOGGED_PTHREAD_STACK_MIN`]).
+pub const MIN_SHRINKABLE_STACK_SIZE: usize = 1 << TOO_SMALL_SHIFT;
+
+/// Hardcoded creator suffix the shrink helper skips on, checked
+/// before the ignored-pattern loop: `ends_with("/libhwui.so")` →
+/// `Inside libhwui.so, skip adjusting.` REA audit NEW-2.
+pub const HWUI_CREATOR_SUFFIX: &str = "/libhwui.so";
+
+/// Model the binary's lazy default-stack-size measurement: the
+/// cached default is measured once from a fresh attr's
+/// `pthread_attr_getstacksize`, and if that reads 0 the hardcoded
+/// [`FALLBACK_DEFAULT_STACK_SIZE`] (`0xfc000`) is used instead.
+pub fn resolve_default_stack_size(measured_fresh_attr_size: usize) -> usize {
+    if measured_fresh_attr_size == 0 {
+        FALLBACK_DEFAULT_STACK_SIZE
+    } else {
+        measured_fresh_attr_size
+    }
+}
 
 /// The replacement `pthread_create`, as data.
 pub fn pthread_create_replacement() -> Replacement {
@@ -145,27 +201,58 @@ pub enum ShrinkDecision {
     Disabled,
     /// `dladdr` could not identify the creating SO.
     UnknownCreator,
+    /// The attr passed to the shrink helper is NULL:
+    /// `attr is null, skip adjusting.` (REA audit NEW-1 — the
+    /// helper's first branch.)
+    NullAttr,
+    /// The creating SO ends with the hardcoded `/libhwui.so` suffix:
+    /// `Inside libhwui.so, skip adjusting.` (REA audit NEW-2 —
+    /// checked before the ignored-pattern loop.)
+    HwuiCreator { creator_so: String },
     /// The creating SO matches an ignored-creator pattern.
     IgnoredCreator { creator_so: String },
-    /// The requested stack size is not the default native stack size.
+    /// The requested stack size is neither the default native stack
+    /// size nor [`ALT_ACCEPTED_STACK_SIZE`] (`0x104000`).
     NotDefaultSize { requested: usize, default: usize },
-    /// Halving would go below `PTHREAD_STACK_MIN`.
+    /// The binary's too-small gate failed: `size >> 14 == 0`.
+    /// `stack_min` is the value the native log passes as
+    /// `PTHREAD_STACK_MIN` ([`LOGGED_PTHREAD_STACK_MIN`] = 8192),
+    /// kept for parity with that log line.
     TooSmallToHalve { requested: usize, stack_min: usize },
-    /// Shrink the stack from `from` to `to` (= `from / 2`).
+    /// Shrink the stack from `from` to `to` (= `from >> 1`).
     Shrink { from: usize, to: usize },
 }
 
 /// The pure shrink decision, in the native branch order.
 ///
 /// `creator_so` is `None` when the caller could not be identified
-/// (the `dladdr` failure path).
+/// (the `dladdr` failure path). `attr_present` is `false` when the
+/// attr handed to the shrink helper is NULL (native:
+/// `attr is null, skip adjusting.`).
+///
+/// Ordering nuance (REA audit A9): the two pre-helper gates —
+/// `UnknownCreator` and `Disabled` — are checked in that order
+/// here, but in the binary they are not ordered branches at all:
+/// the replacement `pthread_create` invokes the helper **only if**
+/// `dladdr` succeeded **and** the shrink flag is on, and the helper
+/// itself never tests the flag. The divergence is observable only
+/// in the (unknown creator, disabled) corner of this pure function;
+/// the native outcome (no adjustment) is the same either way.
+///
+/// The size and too-small gates take no `PTHREAD_STACK_MIN`
+/// parameter: the binary accepts `default` **or**
+/// [`ALT_ACCEPTED_STACK_SIZE`], and its too-small test is the
+/// hardcoded `size >> 14 != 0` with log constant
+/// [`LOGGED_PTHREAD_STACK_MIN`]. (The earlier port's
+/// `requested / 2 < stack_min` formulation diverged for sizes
+/// 16384–32767 when the caller passed `stack_min = 16384`.)
 pub fn shrink_decision(
     shrink_enabled: bool,
     creator_so: Option<&str>,
     ignored_patterns: &[String],
+    attr_present: bool,
     requested_stack_size: usize,
     default_stack_size: usize,
-    pthread_stack_min: usize,
 ) -> ShrinkDecision {
     let creator = match creator_so {
         Some(c) => c,
@@ -174,6 +261,16 @@ pub fn shrink_decision(
     if !shrink_enabled {
         return ShrinkDecision::Disabled;
     }
+    // Helper branch 0: attr == NULL.
+    if !attr_present {
+        return ShrinkDecision::NullAttr;
+    }
+    // Helper branch 1: hardcoded libhwui suffix, before the patterns.
+    if creator.ends_with(HWUI_CREATOR_SUFFIX) {
+        return ShrinkDecision::HwuiCreator {
+            creator_so: creator.to_string(),
+        };
+    }
     for pat in ignored_patterns {
         if pattern::is_match(pat, creator).unwrap_or(false) {
             return ShrinkDecision::IgnoredCreator {
@@ -181,21 +278,23 @@ pub fn shrink_decision(
             };
         }
     }
-    if requested_stack_size != default_stack_size {
+    if requested_stack_size != default_stack_size
+        && requested_stack_size != ALT_ACCEPTED_STACK_SIZE
+    {
         return ShrinkDecision::NotDefaultSize {
             requested: requested_stack_size,
             default: default_stack_size,
         };
     }
-    if requested_stack_size / 2 < pthread_stack_min {
+    if requested_stack_size >> TOO_SMALL_SHIFT == 0 {
         return ShrinkDecision::TooSmallToHalve {
             requested: requested_stack_size,
-            stack_min: pthread_stack_min,
+            stack_min: LOGGED_PTHREAD_STACK_MIN,
         };
     }
     ShrinkDecision::Shrink {
         from: requested_stack_size,
-        to: requested_stack_size / 2,
+        to: requested_stack_size >> 1,
     }
 }
 
@@ -206,6 +305,10 @@ pub struct PthreadStats {
     pub creates_shrunk: usize,
     pub creates_ignored_creator: usize,
     pub creates_unknown_creator: usize,
+    /// Creates skipped because the attr was NULL.
+    pub creates_null_attr: usize,
+    /// Creates skipped by the hardcoded `/libhwui.so` suffix branch.
+    pub creates_hwui_creator: usize,
 }
 
 /// The pthread hook's model: configuration, install state, resolved
@@ -400,9 +503,9 @@ impl PthreadHook {
     pub fn record_pthread_create(
         &mut self,
         creator_so: Option<&str>,
+        attr_present: bool,
         requested_stack_size: usize,
         default_stack_size: usize,
-        pthread_stack_min: usize,
     ) -> ShrinkDecision {
         self.stats.creates_seen += 1;
         let mut patterns: Vec<String> = DEFAULT_IGNORED_CREATOR_PATTERNS
@@ -414,14 +517,16 @@ impl PthreadHook {
             self.shrink_enabled,
             creator_so,
             &patterns,
+            attr_present,
             requested_stack_size,
             default_stack_size,
-            pthread_stack_min,
         );
         match &decision {
             ShrinkDecision::Shrink { .. } => self.stats.creates_shrunk += 1,
             ShrinkDecision::IgnoredCreator { .. } => self.stats.creates_ignored_creator += 1,
             ShrinkDecision::UnknownCreator => self.stats.creates_unknown_creator += 1,
+            ShrinkDecision::NullAttr => self.stats.creates_null_attr += 1,
+            ShrinkDecision::HwuiCreator { .. } => self.stats.creates_hwui_creator += 1,
             _ => {}
         }
         decision
@@ -524,43 +629,180 @@ mod tests {
         let pats: Vec<String> = vec![".*libignored\\.so$".to_string()];
         // Unknown caller first (dladdr failure path).
         assert_eq!(
-            shrink_decision(true, None, &pats, DEFAULT, DEFAULT, MIN),
+            shrink_decision(true, None, &pats, true, DEFAULT, DEFAULT),
             ShrinkDecision::UnknownCreator
         );
         // Disabled.
         assert_eq!(
-            shrink_decision(false, Some("/x/liba.so"), &pats, DEFAULT, DEFAULT, MIN),
+            shrink_decision(false, Some("/x/liba.so"), &pats, true, DEFAULT, DEFAULT),
             ShrinkDecision::Disabled
+        );
+        // Null attr: the helper's first branch.
+        assert_eq!(
+            shrink_decision(true, Some("/x/liba.so"), &pats, false, DEFAULT, DEFAULT),
+            ShrinkDecision::NullAttr
         );
         // Ignored creator.
         assert!(matches!(
-            shrink_decision(true, Some("/x/libignored.so"), &pats, DEFAULT, DEFAULT, MIN),
+            shrink_decision(true, Some("/x/libignored.so"), &pats, true, DEFAULT, DEFAULT),
             ShrinkDecision::IgnoredCreator { .. }
         ));
-        // Non-default size: give up.
+        // Non-default size (and not the extra accepted constant): give up.
         assert_eq!(
-            shrink_decision(true, Some("/x/liba.so"), &pats, DEFAULT / 2, DEFAULT, MIN),
+            shrink_decision(true, Some("/x/liba.so"), &pats, true, DEFAULT / 2, DEFAULT),
             ShrinkDecision::NotDefaultSize {
                 requested: DEFAULT / 2,
                 default: DEFAULT
             }
         );
-        // Too small to halve: requested == default but default/2 < MIN.
+        // Too small: requested == default but `size >> 14 == 0`; the
+        // logged stack_min is the binary's hardcoded 8192.
         assert_eq!(
-            shrink_decision(true, Some("/x/liba.so"), &pats, MIN, MIN, MIN),
+            shrink_decision(true, Some("/x/liba.so"), &pats, true, MIN / 2, MIN / 2),
             ShrinkDecision::TooSmallToHalve {
-                requested: MIN,
-                stack_min: MIN
+                requested: MIN / 2,
+                stack_min: LOGGED_PTHREAD_STACK_MIN
             }
         );
+        assert_eq!(LOGGED_PTHREAD_STACK_MIN, 8192);
         // The happy path: halve.
         assert_eq!(
-            shrink_decision(true, Some("/x/liba.so"), &pats, DEFAULT, DEFAULT, MIN),
+            shrink_decision(true, Some("/x/liba.so"), &pats, true, DEFAULT, DEFAULT),
             ShrinkDecision::Shrink {
                 from: DEFAULT,
                 to: DEFAULT / 2
             }
         );
+    }
+
+    #[test]
+    fn shrink_accepts_alt_stack_size_0x104000() {
+        // REFUTED-1: 0x104000 is accepted even when it differs from
+        // the (lazily measured) default.
+        let pats: Vec<String> = Vec::new();
+        assert_eq!(ALT_ACCEPTED_STACK_SIZE, 1_064_960);
+        assert_eq!(
+            shrink_decision(
+                true,
+                Some("/x/liba.so"),
+                &pats,
+                true,
+                ALT_ACCEPTED_STACK_SIZE,
+                DEFAULT
+            ),
+            ShrinkDecision::Shrink {
+                from: ALT_ACCEPTED_STACK_SIZE,
+                to: ALT_ACCEPTED_STACK_SIZE / 2
+            }
+        );
+    }
+
+    #[test]
+    fn shrink_too_small_gate_is_shift_test() {
+        // REFUTED-2: sizes 16384..=32767 pass the binary's
+        // `size >> 14 != 0` gate and are halved — the old
+        // `size / 2 < 16384` formulation wrongly rejected them.
+        let pats: Vec<String> = Vec::new();
+        for size in [MIN_SHRINKABLE_STACK_SIZE, 20_000, 32_767] {
+            assert_eq!(
+                shrink_decision(true, Some("/x/liba.so"), &pats, true, size, size),
+                ShrinkDecision::Shrink {
+                    from: size,
+                    to: size / 2
+                },
+                "size {size}"
+            );
+        }
+        // Just below the shift threshold: too small.
+        assert_eq!(
+            shrink_decision(
+                true,
+                Some("/x/liba.so"),
+                &pats,
+                true,
+                MIN_SHRINKABLE_STACK_SIZE - 1,
+                MIN_SHRINKABLE_STACK_SIZE - 1
+            ),
+            ShrinkDecision::TooSmallToHalve {
+                requested: MIN_SHRINKABLE_STACK_SIZE - 1,
+                stack_min: LOGGED_PTHREAD_STACK_MIN
+            }
+        );
+    }
+
+    #[test]
+    fn shrink_null_attr_and_hwui_precede_patterns() {
+        // NEW-1 / NEW-2: both new branches run before the pattern
+        // loop — here the pattern would match every creator.
+        let pats: Vec<String> = vec![".*\\.so$".to_string()];
+        assert_eq!(
+            shrink_decision(
+                true,
+                Some("/system/lib/libhwui.so"),
+                &pats,
+                false,
+                DEFAULT,
+                DEFAULT
+            ),
+            ShrinkDecision::NullAttr
+        );
+        assert!(matches!(
+            shrink_decision(
+                true,
+                Some("/system/lib/libhwui.so"),
+                &pats,
+                true,
+                DEFAULT,
+                DEFAULT
+            ),
+            ShrinkDecision::HwuiCreator { .. }
+        ));
+        // A creator merely containing the suffix mid-path does not
+        // hit the suffix branch; it falls through to the pattern loop.
+        assert!(matches!(
+            shrink_decision(
+                true,
+                Some("/x/libhwui.so/libfoo.so"),
+                &pats,
+                true,
+                DEFAULT,
+                DEFAULT
+            ),
+            ShrinkDecision::IgnoredCreator { .. }
+        ));
+    }
+
+    #[test]
+    fn default_stack_size_resolution_fallback() {
+        assert_eq!(resolve_default_stack_size(0), FALLBACK_DEFAULT_STACK_SIZE);
+        assert_eq!(FALLBACK_DEFAULT_STACK_SIZE, 0xfc000);
+        assert_eq!(resolve_default_stack_size(123_456), 123_456);
+    }
+
+    #[test]
+    fn libstdcxx_pattern_matches_binary_bytes() {
+        // NEW-3: the stored pattern is the binary's exact bytes,
+        // with the dot before the first `so` unescaped.
+        assert!(DEFAULT_IGNORED_CREATOR_PATTERNS
+            .contains(&".*libstdc\\+\\+.so\\.so$"));
+        assert!(!DEFAULT_IGNORED_CREATOR_PATTERNS
+            .contains(&".*libstdc\\+\\+\\.so\\.so$"));
+        // …and it still matches the real creator name.
+        let pats: Vec<String> = DEFAULT_IGNORED_CREATOR_PATTERNS
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(matches!(
+            shrink_decision(
+                true,
+                Some("/x/libstdc++.so.so"),
+                &pats,
+                true,
+                DEFAULT,
+                DEFAULT
+            ),
+            ShrinkDecision::IgnoredCreator { .. }
+        ));
     }
 
     #[test]
@@ -570,12 +812,12 @@ mod tests {
         // Default ignore list includes the matrix libraries themselves.
         let d = hook.record_pthread_create(
             Some("/data/app/libmatrix-pthreadhook.so"),
+            true,
             DEFAULT,
             DEFAULT,
-            MIN,
         );
         assert!(matches!(d, ShrinkDecision::IgnoredCreator { .. }));
-        let d = hook.record_pthread_create(Some("/data/app/libapp.so"), DEFAULT, DEFAULT, MIN);
+        let d = hook.record_pthread_create(Some("/data/app/libapp.so"), true, DEFAULT, DEFAULT);
         assert_eq!(
             d,
             ShrinkDecision::Shrink {
@@ -583,12 +825,24 @@ mod tests {
                 to: DEFAULT / 2
             }
         );
-        let d = hook.record_pthread_create(None, DEFAULT, DEFAULT, MIN);
+        let d = hook.record_pthread_create(None, true, DEFAULT, DEFAULT);
         assert_eq!(d, ShrinkDecision::UnknownCreator);
+        // Null attr and the libhwui suffix branch are booked too.
+        let d = hook.record_pthread_create(Some("/data/app/libapp.so"), false, DEFAULT, DEFAULT);
+        assert_eq!(d, ShrinkDecision::NullAttr);
+        let d = hook.record_pthread_create(
+            Some("/system/lib/libhwui.so"),
+            true,
+            DEFAULT,
+            DEFAULT,
+        );
+        assert!(matches!(d, ShrinkDecision::HwuiCreator { .. }));
         let stats = hook.stats();
-        assert_eq!(stats.creates_seen, 3);
+        assert_eq!(stats.creates_seen, 5);
         assert_eq!(stats.creates_shrunk, 1);
         assert_eq!(stats.creates_ignored_creator, 1);
         assert_eq!(stats.creates_unknown_creator, 1);
+        assert_eq!(stats.creates_null_attr, 1);
+        assert_eq!(stats.creates_hwui_creator, 1);
     }
 }

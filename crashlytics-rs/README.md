@@ -145,7 +145,10 @@ for `crashpadMain`):
   (**inference:** it is the path of `libcrashlytics-common.so`,
   matching the error string `"Could not load libcrashlytics-common.so from %s"`);
 * resolves `CrashpadHandlerMain` from the common library and calls
-  it with the converted `(argc, argv)`;
+  it with **`argc - 1`** and the remaining `argv` — element 1 (the
+  common-library path) is extracted from the vector first, so it is
+  not passed on (mirroring the trampoline's `argc - 1, argv + 1`
+  convention; REA audit NEW-1);
 * on resolution failure logs `"Unable to load necessary components to capture crash"`
   under tag `"libcrashlytics"` and returns 0.
 

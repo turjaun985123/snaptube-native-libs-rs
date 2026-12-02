@@ -205,6 +205,10 @@ fn asc_parse() {
     assert_eq!(mp3cvt::mp4::parse_asc(&ASC), Some((44100, 2)));
     assert_eq!(mp3cvt::mp4::parse_asc(&[]), None);
     assert_eq!(mp3cvt::mp4::parse_asc(&[0x12]), None);
+    // Mono is forced to stereo by the original's ASC parser
+    // (`if (param_2[0x10] == 1) param_2[0x10] = 2;`): AAC-LC /
+    // 44100 Hz / channelConfiguration 1 = bytes 0x12 0x08.
+    assert_eq!(mp3cvt::mp4::parse_asc(&[0x12, 0x08]), Some((44100, 2)));
 }
 
 #[test]
@@ -355,7 +359,9 @@ fn cancelled_conversion_errors_and_removes_output() {
 
 fn make_fmp4() -> (Vec<u8>, Vec<Vec<u8>>) {
     let samples: Vec<Vec<u8>> = vec![vec![0x44; 8], vec![0x55; 12]];
-    let ftyp = bx(b"ftyp", b"isom\0\0\0\0isomiso6dash");
+    // Major brand "dash": that is what the original's isDashFormat
+    // checks (bytes 8..12), so the convert path accepts this file.
+    let ftyp = bx(b"ftyp", b"dash\0\0\0\0isomiso6dash");
     // moov: trak (stsd only matters) + mvex/trex defaults zero.
     let mut trex_p = Vec::new();
     trex_p.extend_from_slice(&u32b(1));
@@ -408,11 +414,30 @@ fn make_fmp4() -> (Vec<u8>, Vec<Vec<u8>>) {
 
 #[test]
 fn dash_detection() {
+    // The original's definition (DASH2MPEG::isDashFormat @ 0x7cfa0,
+    // decompiled in the REA audit): seek to offset 8, read 4 bytes,
+    // strcasecmp(bytes, "dash") == 0 — the ftyp major brand decides.
+    // A moof is neither required nor sufficient.
+    //
+    // Brand "dash" with no moof anywhere -> true.
+    let dash_brand_only = bx(b"ftyp", b"dash\0\0\0\0dash");
+    assert!(mp3cvt::is_dash_format(&dash_brand_only));
+    // The brand comparison is case-insensitive (strcasecmp).
+    let dash_upper = bx(b"ftyp", b"DASH\0\0\0\0DASH");
+    assert!(mp3cvt::is_dash_format(&dash_upper));
+    // The fragmented fixture (major brand "dash", moof present) -> true.
     let (fmp4, _) = make_fmp4();
     assert!(mp3cvt::is_dash_format(&fmp4));
+    // The same fragmented file re-branded "isom" -> false, moof or not.
+    let mut fmp4_isom = fmp4.clone();
+    fmp4_isom[8..12].copy_from_slice(b"isom");
+    assert!(!mp3cvt::is_dash_format(&fmp4_isom));
+    // Plain M4A (major brand "M4A ") -> false.
     let (plain, _) = make_m4a();
     assert!(!mp3cvt::is_dash_format(&plain));
+    // Too short to hold a major brand at bytes 8..12 -> false.
     assert!(!mp3cvt::is_dash_format(b"junk"));
+    assert!(!mp3cvt::is_dash_format(b"\0\0\0\x08ftyp"));
 }
 
 #[test]

@@ -65,7 +65,8 @@
 //! `CrashpadHandlerMain` from `libcrashlytics-common.so` (error
 //! strings `"Could not load libcrashlytics-common.so from %s"`,
 //! `"Could not find CrashpadHandlerMain in libcrashlytics-common.so"`),
-//! calls it, and on failure logs `"Unable to load necessary
+//! calls it with `argc - 1` (element 1 was extracted from the
+//! vector first), and on failure logs `"Unable to load necessary
 //! components to capture crash"` under tag `"libcrashlytics"`.
 //! This process is the out-of-process Crashpad handler: Android
 //! starts it via `app_process` with `CrashpadMain.main` when a

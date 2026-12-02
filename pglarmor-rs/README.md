@@ -118,24 +118,40 @@ classes.dex, plus the `com.pgl.ssdk.aq` caller in classes3.dex.)
 
 ## 4. Inside the native core — what the evidence shows
 
+> **REA/Ghidra audit update (2026-12-02):** the original static-RE
+> verdicts in this section — "cores are giant flattened functions" and
+> "pointer encoding inconclusive / core transform unrecovered" — are
+> **superseded**. A REA CLI v7.0.0 / Ghidra 12.2 decompiler audit
+> (evidence: `~/workspace/snaptube-re/rea-audit/pglarmor-nms.md`)
+> recovered the architecture, the pointer encoding, and the native
+> primitive set. What remains unrecovered is only the VM-bytecode
+> *composition* (see the end of this section). The crate's transform
+> therefore stays explicitly `Unsupported` — see §5.
+
 The two core transforms (encrypt 0x35A8, decrypt 0x3EA8) and the code
 they pull in occupy most of `.text` (~50 KB of the 68 KB file) and are
-**obfuscated**:
+**obfuscated**, but not in the way the first pass concluded:
 
-- **Control-flow flattening with opaque predicates.** Both cores open
-  by initialising stack state variables (encrypt: `0x280`; decrypt:
-  `0x163`, `0x94`) and immediately doing meaningless-looking
-  arithmetic on them (compare against `0x680`; a `x*x*4+4 mod 19`
-  divisibility test) — the classic flattened-state-machine pattern.
-  Almost no internal `BL` calls exist in the whole `.text`; the cores
-  are giant branch-linked regions, not a call graph.
-- **Encoded pointer/data tables.** Of 264 `R_AARCH64_RELATIVE`
-  relocations, only 12 point inside `.text`; the other 252 addends
-  (e.g. the value `0x45D16` repeated dozens of times in
-  `.data.rel.ro`, values like `0x103E38C`) do not point inside the
-  loaded image at all. That is not how ordinary pointer tables look;
-  it is consistent with data encoded for the obfuscated core.
-  **Inconclusive:** the exact encoding was not recovered.
+- **The "cores" are tiny entry stubs into a bytecode VM — not giant
+  flattened functions.** Each stub packs its arguments into a stack
+  struct, seeds a state variable (encrypt: `0x280`; decrypt: `0x163`,
+  `0x94`), and calls a single threaded-code bytecode VM interpreter,
+  `FUN_00104460` (ELF 0x4460). Dispatch is: opcode = bytecode
+  word & 0x3f, looked up in a 64-entry handler table at ELF 0x13B18,
+  with handler = stored value − 0x3c4ae; each handler tail-continues
+  through the interpreter, which passes itself as the continuation.
+  The ~50 KB of `.text` that static RE read as "the cores" is the VM
+  handler population plus native helper functions, which is why it
+  had almost no `BL` structure. Two further VM entry stubs of a
+  second module exist (states `0x16b`/`0xa7` and `0xd0`/`0x1f2`).
+- **Pointer encoding — SOLVED.** The encoding is additive, with
+  per-module constants: stored value − constant = real pointer.
+  The core module's constant is `0x6481E8`; a second module uses
+  `0x96AE30`. Decoded this way, the VM bytecode programs are located
+  in `.rodata` at ELF 0x21A0 (encrypt) and ELF 0x25E0 (decrypt), and
+  the handler table sits at ELF 0x13B18. The old "mystery addend
+  `0x45D16`, repeated dozens of times in `.data.rel.ro`" is an
+  encoded handler pointer (table entry 15), not core data.
 - **XOR-obfuscated strings.** No meaningful plaintext strings exist
   in the binary. The one string the code was observed to materialise
   is decoded by the helper at 0x3334,
@@ -152,15 +168,34 @@ they pull in occupy most of `.text` (~50 KB of the 68 KB file) and are
   input buffer and as a stored byte — i.e. it builds a 12-entry
   `(index, byte)` sample table from the plaintext and passes it
   onward (at 0x3AAC with count `0xC`). The decrypt core calls neither
-  the urandom reader nor `rand`. This asymmetry is exactly what an
-  encrypt-with-random-header / deterministic-decrypt scheme looks
-  like, but the full transform — key schedule, round structure, how
-  the sample table and urandom bytes are combined — was **not**
-  recovered and is stated here as inconclusive rather than guessed.
+  the urandom reader nor `rand`. (REA note: the urandom read loop
+  retries on both `EINTR` (4) **and** `EAGAIN` (11); the `rand()`
+  claim itself was not re-verified by the REA audit.)
 - A `.data` callback table (slots at 0x18330…) hands the core plain
   helper pointers (memcpy-like copy at 0x3364, the urandom reader,
-  the exception checker, …) interleaved with more out-of-image
-  encoded values (0x64A388, 0x96D7E0, …).
+  the exception checker, …) interleaved with the encoded VM pointer
+  block decoded above.
+- **Primitives recovered by REA/Ghidra** (all decompiled; none were
+  visible to the earlier static RE):
+  - **AES** — S-box at ELF 0x2B70 verified byte-identical to the
+    standard AES S-box, Rcon table at ELF 0x2C70. Two key schedules
+    selected by a flag: Nk=8 / Nr=14 = **standard AES-256**, and
+    Nk=4 / Nr=6 = a **reduced-round AES-128 variant** (nonstandard).
+  - **TEA** at ELF 0x4068 — 8-byte block, delta `0x9e3779b9`, with
+    its additions in MBA-obfuscated form.
+  - **Repeating 8-byte-key XOR** at ELF 0x41C8, key
+    `11 73 93 17 2a ae f5 ad` at ELF 0x2130 (reached through the same
+    encoded-pointer scheme).
+  - **Byte quicksort** at ELF 0xECAC (recursive partition sort over a
+    byte array).
+- **Still unknown — the composition.** Which primitive(s) the
+  encrypt/decrypt VM programs invoke, in which mode of operation,
+  and how the keys are derived and wired (urandom bytes, the
+  `rand()` sample table, the 8-byte XOR key, any AES/TEA keys) lives
+  in the encoded VM bytecode at ELF 0x21A0 / 0x25E0 and was **not**
+  recovered. Precisely: **primitives identified, composition not yet
+  recovered.** A working reimplementation is still not possible from
+  the audit alone; the next step would be a VM-bytecode lifter.
 
 ## 5. Port scope
 
@@ -184,9 +219,12 @@ Implemented (in `src/`):
 Explicit non-goals — **not faked, not approximated**:
 
 - The cypher-4 core transforms themselves (encrypt/decrypt of actual
-  payloads). They are obfuscated beyond what static analysis
-  recovered; any payload passed to `bc` with a valid op code gets an
-  explicit `UnsupportedCoreTransform` error.
+  payloads). The native primitives are now identified (AES-256 and a
+  reduced-round AES-128 variant, TEA, an 8-byte-key repeating XOR, a
+  byte quicksort — see §4), but the VM-bytecode composition — mode of
+  operation and key-derivation wiring — is not yet recovered, so the
+  transform is **not** implemented: any payload passed to `bc` with a
+  valid op code gets an explicit `UnsupportedCoreTransform` error.
 - The gzip stage of the Java string pipeline (plain `java.util.zip`
   in the original; reimplementing DEFLATE is out of scope for a
   zero-dependency surface port).

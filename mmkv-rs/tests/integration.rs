@@ -117,7 +117,8 @@ fn byte_level_format() {
     let meta_raw = std::fs::read(dir.join("fmt.crc")).unwrap();
     let stored_crc = u32::from_le_bytes(meta_raw[0..4].try_into().unwrap());
     assert_eq!(stored_crc, crc32::crc32(&raw[4..9]));
-    let stored_actual = u64::from_le_bytes(meta_raw[16..24].try_into().unwrap());
+    // Meta actual_size is a u32 at offset 28 (after the IV at 12..28).
+    let stored_actual = u32::from_le_bytes(meta_raw[28..32].try_into().unwrap());
     assert_eq!(stored_actual, 5);
 }
 
@@ -173,10 +174,10 @@ fn encrypted_store_is_rejected() {
         kv.set_string("k", "v").unwrap();
     }
     // Simulate an encrypted store: write a non-zero IV into the meta
-    // file at offset 24 (the vector field).
+    // file at offset 12 (the vector field, 16 bytes at 12..28).
     let meta_path = dir.join("s.crc");
     let mut meta_raw = std::fs::read(&meta_path).unwrap();
-    meta_raw[24] = 1;
+    meta_raw[12] = 1;
     std::fs::write(&meta_path, &meta_raw).unwrap();
 
     match Mmkv::open(&dir, "s") {

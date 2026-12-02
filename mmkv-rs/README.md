@@ -130,20 +130,37 @@ Value payloads:
 
 ### 3.2 Meta file `<id>.crc`
 
-Fields (all little-endian), as implemented by this port:
+Fields (all little-endian), as implemented by this port. The offsets
+through `actual_size` are **binary-derived** (REA audit of
+`libmmkv.so`, correcting an earlier revision of this table — see the
+changelog in §8):
 
 | offset | size | field |
 |---|---|---|
 | 0 | 4 | `crc_digest` — CRC-32 (zlib) of data bytes `[4, 4 + actual_size)` |
 | 4 | 4 | `version` — meta-info version (this port writes 4) |
 | 8 | 4 | `sequence` — bumped on each full write-back |
-| 12 | 4 | padding (zero) |
-| 16 | 8 | `actual_size` (u64) |
-| 24 | 16 | `iv` — AES initialisation vector; all-zero = plaintext |
+| 12 | 16 | `iv` — AES initialisation vector; all-zero = plaintext |
+| 28 | 4 | `actual_size` (u32) |
+| 32 | 8 | reserved (zero) |
 | 40 | 8 | `flags` (bit 0 in the public design: per-key expiration enabled) |
 | 48 | 4 | `last_actual_size` |
 | 52 | 4 | `last_crc_digest` |
 | 56 | 72 | reserved (zero); file is 128 bytes as written by this port |
+
+Evidence for the corrected rows: in `loadFromFile` (FUN_0014c3dc),
+when a crypter exists and the meta version is > 1, the binary passes
+`meta + 0xc` with length `0x10` to the crypter's set-vector — the IV
+is the 16 bytes at offset **12**. In `readActualSize`
+(FUN_0014cb34) the meta actual size is read as `puVar6[7]` — a u32
+at index 7, i.e. offset **28** — and formatted with `%u`. (The old
+table's u64 size at offset 16 would have sat *inside* the IV.) The
+native meta struct is at least **112 bytes**: the reset path in
+`loadFromFile` copies it qword-by-qword through index `0xd`
+(14 qwords). This port's 128-byte file remains compatible with that
+bound. The native offsets of `flags` and the last-confirmed pair
+were not pinned down by the audit; their placement above remains
+this port's choice.
 
 Load behaviour implemented here, following the native log messages:
 the meta file is authoritative for the actual size when present
@@ -183,11 +200,15 @@ valid entry prefix and truncate) or `Recovery::Discard` (start empty).
 **Known from the public MMKV design** (consistent with all of the
 above, but *not* independently re-derived from this stripped binary):
 the exact entry framing of §3.1 (total-length prefix + two
-length-delimited fields), the tombstone-by-empty-value rule, the
-payload codings of §3.1, and the field *order* of §3.2.
+length-delimited fields), the tombstone-by-empty-value rule, and the
+payload codings of §3.1. The field layout of §3.2 through
+`actual_size` has since been re-derived from the binary by the REA
+audit (see §3.2); the offsets of `flags` and the last-confirmed pair
+remain public-design placement, not binary-derived.
 
 **Not recovered:** the native meta struct's exact total size and tail
-padding (this port writes 128 bytes with a zeroed tail), the AES mode
+padding (the REA audit proved a lower bound of 112 bytes; this port
+writes 128 bytes with a zeroed tail), the AES mode
 and key-derivation details, the multi-process/ashmem wire behaviour,
 and the expiration timestamp coding used by the `_v2` encoders. Those
 are documented gaps, not guesses dressed as facts.
@@ -293,3 +314,18 @@ kv.sync()?;
   entry bytes, meta CRC/actual-size offsets), CRC corruption
   detection, recover-prefix, encrypted-store rejection, type
   mismatch, compaction, default instance id.
+
+## 8. Changelog
+
+- **REA-audit correction — `.crc` meta layout (breaking).** The
+  §3.2 layout from offset 12 was refuted by decompilation of
+  `libmmkv.so` (`loadFromFile` FUN_0014c3dc, `readActualSize`
+  FUN_0014cb34): the AES IV is at offset **12** (16 bytes), not 24,
+  and the meta `actual_size` is a **u32 at offset 28**, not a u64 at
+  offset 16. The crate now reads/writes that layout, and
+  encrypted-store detection tests the IV at offset 12 (previously it
+  read offset 24 — only the IV's last 4 bytes — so detection could
+  miss encrypted stores). **API change:** `MetaInfo::actual_size`
+  changed type from `u64` to `u32` to match the native field.
+  Meta files written by the previous revision of this port are not
+  layout-compatible with the corrected one.

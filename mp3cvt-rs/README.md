@@ -10,8 +10,8 @@ writes M4A metadata for the Android app.
 > will be executed by GitHub Actions. Nothing below claims a passing
 > test run.
 
-Reverse-engineered statically from SnapTube **7.58.1**
-(`com.snaptube.pro`): ELF census with `readelf`, Capstone disassembly
+Reverse-engineered statically from SnapTube **7.69.1**
+(`com.snaptube.premium`): ELF census with `readelf`, Capstone disassembly
 of the JNI entry points, and a hand-written DEX parser over
 `classes5.dex` (androguard was not available in the analysis
 environment, so the DEX class/method tables were parsed directly).
@@ -96,7 +96,7 @@ public class M4ANativeLib {             // static String LIB_NAME (="mp3cvt", fr
 **Lyrics discrepancy (stated, not papered over):** the `.so` exports
 `readM4aLyrics` / `writeM4aLyrics` JNI functions, but a full scan of
 every DEX's native methods found **no matching `native` declarations**
-in 7.58.1. They are most plausibly vestigial exports from an earlier
+in 7.69.1. They are most plausibly vestigial exports from an earlier
 version; in this build lyrics ride inside the metadata path (`©lyr`).
 
 ## 4. Recovered native flow — `convertM4aToMp3`
@@ -138,9 +138,17 @@ From the 296-byte JNI body and its callees:
    internals combine `mdat` payloads across `moof`s
    (`[combineMdat] …` log strings). Its exact return-value semantics
    were **not** recovered. `isDashFormat` forwards to
-   `DASH2MPEG::isDashFormat(const char*) -> bool` (200 B; not fully
-   disassembled — this port uses the observable "top-level `moof`
-   present" definition).
+   `DASH2MPEG::isDashFormat(const char*) -> bool` (200 B).
+   **Correction (REA audit, Ghidra decompile of
+   `DASH2MPEG::isDashFormat` @ ELF `0x7cfa0`):** the function opens
+   the file, seeks to offset 8, reads 4 bytes and returns
+   `strcasecmp(bytes, "dash") == 0` — it tests whether the `ftyp`
+   **major brand** equals `dash`, case-insensitively. It never looks
+   for a `moof` box and never checks that bytes 4..8 say `ftyp`. An
+   earlier revision of this README (and of the port) stated a
+   "top-level `moof` present" definition, flagged at the time as an
+   assumption; that definition was wrong in both directions and the
+   port now implements the decompiled brand check exactly.
 
 Key internal symbols (demangled): `transcode::Transcode::{trans,
 transcodeMP4file, transcodeAACfile, onPrepareEncoder(const char*, int,
@@ -195,6 +203,27 @@ DASH combiner.
   and writes a plain MP4 with the same `stsd` and sample bytes.
   Returns the number of samples written (the original's `jlong`
   semantics were not recovered — see §4).
+
+### `parse_asc` notes (REA audit of `AudioSpecificConfigFromBitfile`, ELF `0x5170c`)
+
+The field positions this port reads (audioObjectType @ bits 0–4,
+samplingFrequencyIndex @ bits 5–8, channelConfiguration @ bits 9–12,
+or @ bits 33–36 after an explicit rate) match the binary bit-for-bit.
+Two audit findings concern what happens after the fields are read:
+
+- **Mono forcing — implemented.** After parsing, the binary rewrites
+  a channelConfiguration of 1 to 2:
+  `if (param_2[0x10] == 1) param_2[0x10] = 2;`. `parse_asc` now
+  applies the same rewrite, so a mono ASC reports 2 channels.
+- **Explicit-frequency ASC (index 15) — deliberate deviation.** The
+  binary *skips* the 24-bit explicit sampling frequency
+  (`faad_flushbits_ex(ld, 0x18)`) and still assigns
+  `samplingFrequency = get_sample_rate(15)`; what that lookup returns
+  for index 15 was not recovered (if 0, the binary then fails with
+  `0xfe`). This port instead returns the explicit 24-bit rate from
+  the stream. That is more spec-correct, but it is **not** what the
+  binary does; the deviation is kept deliberately and recorded here
+  rather than silently matching an unrecovered downstream value.
 
 ## 7. What the port deliberately does NOT cover
 

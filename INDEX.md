@@ -1,6 +1,6 @@
 # SnapTube Native Libraries — Reverse Engineering + Rust Ports
 
-Every native library (`.so`) inside the SnapTube APK (com.snaptube.pro 7.58.1)
+Every native library (`.so`) inside the SnapTube APK (com.snaptube.premium 7.69.1)
 has been statically reverse-engineered, and each one has its own individual
 Rust crate. One crate per library (grouped only where the libraries form a
 single pipeline: the two daemon variants, the four Crashlytics libs, the two

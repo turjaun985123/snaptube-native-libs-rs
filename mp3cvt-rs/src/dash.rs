@@ -20,18 +20,17 @@ use std::path::Path;
 use crate::error::{CvtResult, Error};
 use crate::mp4::{find, iter_boxes, moov_first_track, starts_with_ftyp, BoxRef};
 
-/// True when the file is a fragmented (DASH-style) MP4: an MP4 whose
-/// top level contains a `moof` box. This is the observable definition
-/// used here; the original's internal check inside
-/// `DASH2MPEG::isDashFormat` (200 bytes) was not fully disassembled.
+/// True when the file is DASH, by the original's exact definition.
+/// `DASH2MPEG::isDashFormat` (ELF `0x7cfa0`; decompiled in the REA
+/// audit of `libmp3cvt.so`) opens the file, seeks to offset 8, reads
+/// 4 bytes and returns `strcasecmp(bytes, "dash") == 0` — i.e. the
+/// `ftyp` **major brand** (bytes 8..12) equals `dash`,
+/// case-insensitively. It never looks for a `moof` box, and never
+/// checks that bytes 4..8 say `ftyp`. (An earlier revision of this
+/// port used a "top-level `moof` present" definition; that was an
+/// assumption and it was wrong in both directions.)
 pub fn is_dash_format(data: &[u8]) -> bool {
-    if !starts_with_ftyp(data) {
-        return false;
-    }
-    match iter_boxes(data, 0, data.len()) {
-        Ok(top) => find(&top, b"moof").is_some(),
-        Err(_) => false,
-    }
+    data.len() >= 12 && data[8..12].eq_ignore_ascii_case(b"dash")
 }
 
 /// Path form of [`is_dash_format`], mirroring the JNI signature
@@ -223,7 +222,9 @@ pub fn convert_dash_to_mpeg(src: &Path, dst: &Path) -> CvtResult<i64> {
         return Err(Error::NotMp4);
     }
     if !is_dash_format(&data) {
-        return Err(Error::Parse("not a fragmented (DASH) MP4: no moof".into()));
+        return Err(Error::Parse(
+            "not a DASH file: ftyp major brand is not \"dash\"".into(),
+        ));
     }
     let (stsd_box, timescale, _codec) = moov_first_track(&data)?;
     let samples = extract_fragment_samples(&data)?;

@@ -203,7 +203,9 @@ Census: SONAME `libmatrix-pthreadhook.so`; NEEDED as in §1;
    `.rodata` (`.*libwechatbacktrace\.so$`, `.*libtrace-canary\.so$`,
    `.*libwechatcrash\.so$`, `.*libmemguard\.so$`, `.*libmemmisc\.so$`,
    `.*liblog\.so$`, `.*libc\.so$`, `.*libm\.so$`, `.*libc\+\+\.so$`,
-   `.*libc\+\+_shared\.so$`, `.*libstdc\+\+\.so\.so$`,
+   `.*libc\+\+_shared\.so$`, `.*libstdc\+\+.so\.so$`
+   (binary bytes verbatim: the dot before the first `so` in the
+   libstdc++ pattern is **unescaped** — REA audit NEW-3),
    `.*libstlport_shared\.so$`, `.*/libwebviewchromium_loader\.so$`,
    `.*/libmatrix-hookcommon\.so$`, `.*/libmatrix-memoryhook\.so$`,
    `.*/libmatrix-pthreadhook\.so$`, `.*/libmatrix-opengl-leak\.so$`,
@@ -249,20 +251,43 @@ then calls the cached original `pthread_create` and destroys the
 attr it created.
 
 The shrink helper's decision chain (tag `Matrix.ThreadStackShinker`
-[sic], strings in order):
+[sic], strings in order; corrected per the REA/Ghidra re-audit of
+2026-12-02, audit item A9):
 
-1. creator matches an ignored-creator pattern →
+0. attr is NULL → `attr is null, skip adjusting.` (NEW-1)
+1. creator ends with the hardcoded suffix `/libhwui.so` →
+   `Inside libhwui.so, skip adjusting.` (NEW-2 — a suffix check,
+   **not** a regex pattern, evaluated before the pattern loop)
+2. creator matches an ignored-creator pattern →
    `Thread in %s was ignored according to ignored creator so patterns.`
-2. `pthread_attr_getstacksize` fails →
+3. `pthread_attr_getstacksize` fails →
    `Fail to call pthread_attr_getstacksize, ret: %d`
-3. size ≠ default native stack size →
+4. size is neither the default native stack size nor the extra
+   accepted constant `0x104000` (1,064,960) →
    `Stack size is not equal to default native stack size (%u != %u), give up adjusting.`
-4. `size/2 < PTHREAD_STACK_MIN` →
+   (REFUTED-1: the gate is `size == default || size == 0x104000`.
+   The default itself is lazily measured from a fresh attr, with
+   hardcoded fallback `0xfc000` = 1,032,192 if that reads 0; the
+   port models this with `resolve_default_stack_size()`.)
+5. `size >> 14 == 0` (the binary's hardcoded too-small test, i.e.
+   `size < 16384`; the value the log passes as `PTHREAD_STACK_MIN`
+   is `0x2000` = **8192**, not bionic's 16384) →
    `Stack size is too small to reduce (%u / 2 < %u (PTHREAD_STACK_MIN)), give up adjusting.`
-5. else `pthread_attr_setstacksize(size/2)` →
+   (REFUTED-2: an earlier port formulation, `size/2 <
+   PTHREAD_STACK_MIN` with `PTHREAD_STACK_MIN = 16384`, diverged
+   for sizes 16384–32767, which the binary does shrink.)
+6. else `pthread_attr_setstacksize(size >> 1)` →
    `Succesfully shrink thread stack size from %u to %u.` [sic];
    set failure → `Fail to call pthread_attr_setstacksize, ret: %d`;
    overall failure → `Fail to adjust stack size, ret: %d`.
+
+Ordering nuance: the port's `shrink_decision()` checks
+`UnknownCreator` before `Disabled`. In the binary those are not
+ordered branches — the replacement invokes the helper only when
+`dladdr` succeeded **and** the shrink flag is on, and the helper
+itself never tests the flag — so the divergence is observable only
+in the (unknown creator, disabled) corner of the pure function;
+the native outcome (no adjustment) is identical.
 
 **Hooked functions — final tally for this library: exactly one,
 `pthread_create`.** Resolved-but-not-hooked originals:
@@ -322,16 +347,23 @@ One crate, `matrix-hook-rs` (lib `matrix_hook`), pure Rust,
   list would silently double-apply), and `do_final_initialize`
   requires pre-initialization (the native JNI entries guard only
   against double-calls).
-* Numeric stack sizes are parameters: the binary compares against
-  the device default and `PTHREAD_STACK_MIN` at runtime, so the port
-  takes both as inputs to `shrink_decision()` rather than inventing
-  constants.
+* The requested stack size is a parameter, and so is the default —
+  but the default is a *lazily measured* runtime value in the
+  binary (fresh-attr read, fallback `0xfc000` when that reads 0;
+  modelled by `resolve_default_stack_size()`), while the other
+  gate values are hardcoded in the binary and are therefore
+  constants in the port, not parameters: the extra accepted size
+  `0x104000`, the too-small shift test `size >> 14 != 0`, and the
+  log's `PTHREAD_STACK_MIN` value 8192.
 
 ### Tests
 
 Unit tests in each module plus `tests/api.rs` integration tests
 (registration, duplicates/invalid input, lifecycle transitions,
 blocked refresh, install-ignored vs installed, pattern-set clearing,
-the full shrink decision chain, SO-load monitor behaviour).
+the full shrink decision chain — including the REA-audit corrections
+(`0x104000` acceptance, the `size >> 14` too-small gate for sizes
+16384–32767, null attr, the `/libhwui.so` suffix branch, and the
+verbatim libstdc++ pattern) — and SO-load monitor behaviour).
 **UNVERIFIED — awaiting CI**: written under the project's write-only
 rule; not compiled or run locally.

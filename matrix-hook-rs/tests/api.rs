@@ -7,9 +7,11 @@
 
 use matrix_hook::engine::HookStatus;
 use matrix_hook::{
-    CallbackSig, HookDescriptor, HookEngine, HookError, IgnoreRule, InitOutcome, InstallOutcome,
-    PthreadHook, RefreshOutcome, Replacement, ShrinkDecision, SoLoadMonitor, DEFAULT_GROUP,
-    HOOKED_SYMBOL, PTHREAD_HOOK_GROUP, RESOLVED_ORIGINALS, TARGET_LIBRARY, XHOOK_VERSION,
+    resolve_default_stack_size, shrink_decision, CallbackSig, HookDescriptor, HookEngine,
+    HookError, IgnoreRule, InitOutcome, InstallOutcome, PthreadHook, RefreshOutcome, Replacement,
+    ShrinkDecision, SoLoadMonitor, ALT_ACCEPTED_STACK_SIZE, DEFAULT_GROUP,
+    FALLBACK_DEFAULT_STACK_SIZE, HOOKED_SYMBOL, LOGGED_PTHREAD_STACK_MIN, PTHREAD_HOOK_GROUP,
+    RESOLVED_ORIGINALS, TARGET_LIBRARY, XHOOK_VERSION,
 };
 
 #[test]
@@ -92,18 +94,18 @@ fn pthread_hook_full_workflow() {
     // A thread created by the custom-ignored SO is left alone...
     let d = hook.record_pthread_create(
         Some("/data/app/libmyengine.so"),
+        true,
         1024 * 1024,
         1024 * 1024,
-        16 * 1024,
     );
     assert!(matches!(d, ShrinkDecision::IgnoredCreator { .. }));
 
     // ...and a normal creator at the default size is halved.
     let d = hook.record_pthread_create(
         Some("/data/app/libapp.so"),
+        true,
         1024 * 1024,
         1024 * 1024,
-        16 * 1024,
     );
     assert_eq!(
         d,
@@ -114,6 +116,53 @@ fn pthread_hook_full_workflow() {
     );
     assert_eq!(hook.stats().creates_seen, 2);
     assert_eq!(hook.stats().creates_shrunk, 1);
+}
+
+#[test]
+fn shrink_decision_rea_audit_corrections() {
+    let pats: Vec<String> = Vec::new();
+    let default = 1024 * 1024;
+    // REFUTED-1: 0x104000 is accepted alongside the default, and the
+    // default falls back to 0xfc000 when a fresh attr reads 0.
+    assert_eq!(ALT_ACCEPTED_STACK_SIZE, 0x104000);
+    assert_eq!(resolve_default_stack_size(0), FALLBACK_DEFAULT_STACK_SIZE);
+    assert_eq!(FALLBACK_DEFAULT_STACK_SIZE, 0xfc000);
+    assert_eq!(
+        shrink_decision(true, Some("/x/liba.so"), &pats, true, 0x104000, default),
+        ShrinkDecision::Shrink {
+            from: 0x104000,
+            to: 0x104000 / 2
+        }
+    );
+    // REFUTED-2: 16384..=32767 pass the `size >> 14 != 0` gate; the
+    // logged PTHREAD_STACK_MIN constant is 8192.
+    assert_eq!(LOGGED_PTHREAD_STACK_MIN, 8192);
+    for size in [16_384usize, 32_767] {
+        assert_eq!(
+            shrink_decision(true, Some("/x/liba.so"), &pats, true, size, size),
+            ShrinkDecision::Shrink {
+                from: size,
+                to: size / 2
+            }
+        );
+    }
+    // NEW-1: null attr skips.
+    assert_eq!(
+        shrink_decision(true, Some("/x/liba.so"), &pats, false, default, default),
+        ShrinkDecision::NullAttr
+    );
+    // NEW-2: the hardcoded /libhwui.so suffix skips.
+    assert!(matches!(
+        shrink_decision(
+            true,
+            Some("/system/lib/libhwui.so"),
+            &pats,
+            true,
+            default,
+            default
+        ),
+        ShrinkDecision::HwuiCreator { .. }
+    ));
 }
 
 #[test]

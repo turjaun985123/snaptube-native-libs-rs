@@ -79,15 +79,32 @@ simply the load name the SSDK's own loader is handed (see below).
 
 ### Dead ends / limits (kept honest)
 
-* **Per-opcode native semantics are not recoverable statically.**
-  `JNI_OnLoad` (@ `0x157a4`, 296 bytes) is control-flow-flattened and
-  works on encrypted string blobs (its immediate pointer arguments are
-  ciphertext, decrypted by an internal helper before
-  `FindClass`/`RegisterNatives`); most of `.rodata` is likewise
-  encrypted/obfuscated short blobs. The opcode table in this crate is
-  therefore documented by *Java call site*, never by invented meaning.
-  The two exceptions pinned by their callers are `172` (boot id) and
-  `224` (feature hash).
+* **Registration is recovered; per-opcode bodies are still unknown.**
+  (REA/Ghidra audit update, 2026-12-02 — evidence:
+  `~/workspace/snaptube-re/rea-audit/pglarmor-nms.md`.) The string
+  decryptor (`FUN_00115304`, ELF 0x15304) is the *same* XOR codec as
+  pglarmor's (`dst[i] = src[i] ^ key[i]` while `key[i] != 0`).
+  `JNI_OnLoad` (@ `0x157a4`, 296 bytes) XOR-decodes the token
+  `"5256"`, converts it with a statically linked `strtoll`, and the
+  continuation is computed as `0x115A2E − (5256 >> 2)` = ELF 0x1550C,
+  where registration lives: `GetEnv` at JNI 1.6 (`0x10006`),
+  `FindClass` on `com/pgl/ssdk/ces/a` (stack-built, dots rewritten to
+  slashes in place), `NewGlobalRef`, then `RegisterNatives` with
+  exactly **1 method** — name `"meta"`, signature
+  `(ILandroid/content/Context;Ljava/lang/Object;)Ljava/lang/Object;`,
+  function pointer ELF 0x3A0BC. Error returns: `−20` if `GetEnv`
+  fails, `−10` if `FindClass`/exception fails, `−3` if
+  `RegisterNatives` fails. The `meta()` implementation at 0x3A0BC is
+  an entry stub of the same family (state seeds `0x14` / `0x43`,
+  pointer-encoding constant `0x67DF58`) that carries the opcode in an
+  args struct into the computed-jump flattened region — so
+  **per-opcode semantics remain STILL-UNKNOWN**: the entry mechanism
+  is precisely characterised, but no per-opcode body could be
+  attributed (Ghidra's jump-table recovery fails on the trampoline).
+  The opcode table in this crate is therefore still documented by
+  *Java call site*, never by invented meaning. The two exceptions
+  pinned by their callers are `172` (boot id) and `224` (feature
+  hash).
 * `androguard` was **not** actually present in the provided Python
   venv (only `capstone` + `pyelftools` were). The DEX work was done
   with a hand-written minimal DEX parser (header / string, type,
@@ -170,7 +187,7 @@ static String getBootid();            // = (String) meta(172, null, null)
 | `ces.a.njss` null-unless-initialised routing | `njss` |
 | SSDK token/report endpoint templates | `endpoint` (verbatim string shapes) |
 | Base64 (standard alphabet table in `.rodata`) | `base64` (RFC 4648 codec) |
-| Native `meta()` bodies per opcode | **Not ported** — obfuscated/encrypted in the binary; modelled by the `NativeBackend` trait, whose default (`UnavailableBackend`) returns `None`, exactly as Java behaves when the `.so` is missing/load-fails |
+| Native `meta()` bodies per opcode | **Not ported** — the registration of `meta` is fully recovered (see Dead ends), but the per-opcode bodies remain inside the computed-jump flattened region and are still unknown; modelled by the `NativeBackend` trait, whose default (`UnavailableBackend`) returns `None`, exactly as Java behaves when the `.so` is missing/load-fails |
 | Java collector switch (`ces.b.a`) internals | **Not ported** — Android-framework wrappers; tabulated in `codes::java_dispatch` only |
 
 Pure Rust, `#![forbid(unsafe_code)]`, zero dependencies.

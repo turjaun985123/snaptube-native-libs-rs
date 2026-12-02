@@ -449,6 +449,14 @@ const ASC_RATES: [u32; 13] = [
 /// Layout: audioObjectType(5) samplingFrequencyIndex(4)
 /// [explicit rate(24) when index == 15] channelConfiguration(4).
 /// SBR/PS extensions after the GASpecificConfig are not interpreted.
+///
+/// Two behaviours relative to the binary's
+/// `AudioSpecificConfigFromBitfile` (ELF `0x5170c`, REA audit):
+/// a parsed channelConfiguration of 1 is forced to 2, exactly as the
+/// binary does; but for an explicit-frequency ASC (index 15) this
+/// port returns the explicit 24-bit rate, whereas the binary skips
+/// that field and still assigns `get_sample_rate(15)` — a deliberate,
+/// documented deviation (see README, "`parse_asc` notes").
 pub fn parse_asc(asc: &[u8]) -> Option<(u32, u8)> {
     // MSB-first bit reader over the ASC bytes.
     fn get_bits(asc: &[u8], pos: usize, n: usize) -> Option<u32> {
@@ -469,6 +477,10 @@ pub fn parse_asc(asc: &[u8]) -> Option<(u32, u8)> {
         (*ASC_RATES.get(sf_index)?, 9)
     };
     let channels = get_bits(asc, chan_pos, 4)? as u8;
+    // The binary's ASC parser forces mono to stereo after parsing
+    // (decompiled `AudioSpecificConfigFromBitfile`, ELF 0x5170c):
+    //   if (param_2[0x10] == 1) param_2[0x10] = 2;
+    let channels = if channels == 1 { 2 } else { channels };
     Some((rate, channels))
 }
 
