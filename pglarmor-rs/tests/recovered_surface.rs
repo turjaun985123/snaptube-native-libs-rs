@@ -43,16 +43,19 @@ fn bc_unknown_op_code_is_native_null() {
 }
 
 #[test]
-fn bc_known_op_codes_are_explicitly_unsupported() {
-    // Never faked: the obfuscated core transforms are not reimplemented.
-    assert_eq!(
-        bc(OP_ENCRYPT, b"hello"),
-        Err(BcError::UnsupportedCoreTransform { op: OP_ENCRYPT })
-    );
-    assert_eq!(
+fn bc_known_op_codes_run_the_recovered_transforms() {
+    // Both core transforms are implemented (README §4c). Encrypt
+    // produces a [0x04 ‖ body ‖ trailer] message longer than the
+    // input; decrypt rejects a too-short input as malformed rather
+    // than reading a garbage length the way the native program would.
+    let out = bc(OP_ENCRYPT, b"hello").unwrap();
+    assert_eq!(out[0], 4);
+    assert_eq!(out.len(), 1 + 16 + 32);
+    assert!(matches!(
         bc(OP_DECRYPT, b"hello"),
-        Err(BcError::UnsupportedCoreTransform { op: OP_DECRYPT })
-    );
+        Err(BcError::MalformedInput(_))
+    ));
+    assert_eq!(bc(OP_ENCRYPT, b""), Err(BcError::EmptyInput));
 }
 
 #[test]
@@ -122,12 +125,11 @@ fn cypher4_encrypt_bytes_error_mapping() {
     // Null / empty input -> 502.
     assert_eq!(cypher4_encrypt_bytes(true, None), (INPUT_INVALID, None));
     assert_eq!(cypher4_encrypt_bytes(true, Some(b"")), (INPUT_INVALID, None));
-    // Non-empty input reaches bc(1010, ..); the core transform is
-    // unsupported in this port, which the wrapper mapping surfaces as
-    // ENCRYPT_FAILED (505) — the same outward code Java produces when
-    // the native call returns null.
-    assert_eq!(
-        cypher4_encrypt_bytes(true, Some(b"payload")),
-        (ENCRYPT_FAILED, None)
-    );
+    // Non-empty input reaches bc(1010, ..) and now succeeds: the
+    // wrapper returns CRYPT_OK with the encrypted message.
+    let (code, out) = cypher4_encrypt_bytes(true, Some(b"payload"));
+    assert_eq!(code, CRYPT_OK);
+    let out = out.expect("encrypted bytes present");
+    assert_eq!(out[0], 4);
+    assert_eq!(out.len(), 1 + 16 + 32);
 }

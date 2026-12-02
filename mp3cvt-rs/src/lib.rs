@@ -60,8 +60,9 @@ pub use convert::{
     clamp_bitrate, convert_m4a_to_mp3, convert_with_codecs, is_cancelled, probe_convertible,
     AacDecoder, ConvertReport, M4a2Mp3Listener, M4a2Mp3Task, Mp3Encoder, NoProgress,
     ProgressListener, DEFAULT_BITRATE_KBPS, MAX_BITRATE_KBPS, MIN_BITRATE_KBPS,
+    MP3_PREFER_BITRATE,
 };
-pub use dash::{convert_dash_to_mpeg, is_dash_format, is_dash_format_path};
+pub use dash::{convert_dash_to_mpeg, is_dash_format, is_dash_format_path, DashConvertResult};
 pub use error::{CvtResult, Error};
 pub use mp4::{MetaValue, Mp4File, Sample, Track, TrackKind};
 

@@ -1,0 +1,25 @@
+===== mod2_c: 24 words @ 0x2b10
+   0  10084001  [op1      @0xc43c]  ld32s  r2, [r4 + 8]
+   1  0004052d  [op45     @0xacb8]  beq    r2, r0, skip 20
+   2  1801003b  [op59     @0x9c6c]  add32  r3, r0, 1
+   3  000434ad  [op45     @0xacb8]  beq    r2, r3, skip 18
+   4  01400218  [op24     @0xb890]  ld64   r5, [r4 + 0]
+   5  380a080f  [op15     @0x9868]  add64  r7, r5, 1
+   6  3000003b  [op59     @0x9c6c]  add32  r6, r0, 0
+   7  000a000d  [op13     @0xa420]  jmp    -> word 10
+   8  380e080f  [op15     @0x9868]  add64  r7, r7, 1
+   9  1801303b  [op59     @0x9c6c]  add32  r3, r3, 1
+  10  08803ad1  [op17.43  @0x6600]  sltu   r1, r3, r2
+  11  0002026d  [op45     @0xacb8]  beq    r1, r0, skip 9
+  12  080060d1  [op17.3   @0x52e8]  shl32  r1, r6, 0
+  13  084a0391  [op17.14  @0x5624]  add64  r1, r1, r5
+  14  080000a8  [op40     @0xc630]  ld8z   r1, [r1 + 0]
+  15  400003a8  [op40     @0xc630]  ld8z   r8, [r7 + 0]
+  16  7ff01ded  [op45     @0xacb8]  beq    r8, r1, skip -9
+  17  3001603b  [op59     @0x9c6c]  add32  r6, r6, 1
+  18  098a0391  [op17.14  @0x5624]  add64  r1, r6, r5
+  19  00020410  [op16     @0xde9c]  st8    [r1 + 0], r8
+  20  0008000d  [op13     @0xa420]  jmp    -> word 8
+  21  1001603b  [op59     @0x9c6c]  add32  r2, r6, 1
+  22  010c2016  [op22     @0xcff4]  st32   [r4 + 12], r2
+  23  07c00791  [op17.30  @0x6c40]  jmpreg r31   ; escape: ==0x4454 native-call, ==LR exit

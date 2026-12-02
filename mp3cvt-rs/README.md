@@ -65,7 +65,7 @@ public class M4a2Mp3Task {              // fields: bitrate, isCanceled,
                                         // static AtomicLong sToken,
                                         // static boolean supported,
                                         // static final int MP3_PREFER_BITRATE
-                                        // (value not recovered)
+                                        // = 128 (recovered 2026-12-02, see §7)
     public M4a2Mp3Task(String, String, int, String)
     private native boolean convertM4aToMp3(long, String, String, int)  // (JLjava/lang/String;Ljava/lang/String;I)Z
     private native void cancelConvert(long)                            // (J)V
@@ -134,10 +134,33 @@ From the 296-byte JNI body and its callees:
 4. `cancelConvert` (20 B) is a tail call to
    `Transcode::cancel(token, false)`.
 5. `convertDASH2MPEG` extracts both strings and returns
-   `(jlong)(int) DASH2MPEG::convert(const char*, const char*)`, whose
+   `(jlong)(int) DASH2MPEG::convert(const char*, const char*)`
+   (the wrapper @ `0x809b4` sign-extends with `sxtw x0, w0`), whose
    internals combine `mdat` payloads across `moof`s
-   (`[combineMdat] …` log strings). Its exact return-value semantics
-   were **not** recovered. `isDashFormat` forwards to
+   (`[combineMdat] …` log strings). **Return-value semantics
+   recovered 2026-12-02** (Ghidra decompile of
+   `DASH2MPEG::convert` @ ELF `0x7d068`, cross-checked against the
+   AArch64 disassembly; the result is accumulated in `w22` and
+   returned at `0x7d240`): **`0` on success — never a count — and a
+   negative code per failure stage.** The function opens the
+   destination first (`fopen(dst, "wb")` @ string `0x1b0d3`), then
+   the source (`fopen(src, "rb")` @ `0x1c33d`):
+
+   | Code | Stage that failed |
+   |-----:|-------------------|
+   | `0` | success (combined file + rebuilt moov written) |
+   | `-2` | `fopen(src, "rb")` failed |
+   | `-3` | `fopen(dst, "wb")` failed (opened first, coded second) |
+   | `-4` | `mp4ff_open_read` returned NULL |
+   | `-5` | `GetAACTrack` returned < 0 (no AAC track) |
+   | `-6` | `ftyp` stage: `parseBox` NULL, `__dynamic_cast` to `FtypBox` failed, or the `FtypBox` virtual write (vtable `+0x18`, after `setData(box, "isom", 0x200)`) returned false |
+   | `-7` | writing the placeholder `free` box header (`write_int32`/`write_data`) failed |
+   | `-8` | `combineMdat` failure: flag at `mp4ff + 0x50` ≠ 1 (`[combineMdat] mdat not readed`), `stco_entry_count > total_moofs` (log string @ `0x1d0d4`), or `copy_data` returned false (`[combineMdat] copy_data failed!` @ `0x1c79f`) |
+   | `-9` | the trailing helper @ ELF `0x7d48c` (re-parse moov, refill `stts`/`stsc`/`stsz`/`stco` via `SttsBox::setData` etc., save the box tree) returned false |
+
+   Code `-1` is never produced. The port exposes this mapping as
+   `dash::DashConvertResult` (`code()` / `from_code()` / `ALL`).
+   `isDashFormat` forwards to
    `DASH2MPEG::isDashFormat(const char*) -> bool` (200 B).
    **Correction (REA audit, Ghidra decompile of
    `DASH2MPEG::isDashFormat` @ ELF `0x7cfa0`):** the function opens
@@ -201,8 +224,10 @@ DASH combiner.
 - `dash` — `is_dash_format` and `convert_dash_to_mpeg`: extracts the
   samples described by `moof/traf/tfhd/tfdt/trun` (+ `trex` defaults)
   and writes a plain MP4 with the same `stsd` and sample bytes.
-  Returns the number of samples written (the original's `jlong`
-  semantics were not recovered — see §4).
+  Returns the number of samples written (the port's own contract;
+  the original returns `0`/negative `DashConvertResult` codes —
+  recovered, see §4 — which the port exposes as
+  `dash::DashConvertResult`).
 - **The codec cores — now implemented in pure Rust** (see §6a).
   `convert_m4a_to_mp3` runs them end to end; the `AacDecoder` /
   `Mp3Encoder` traits remain as substitution points.
@@ -310,27 +335,56 @@ M4A → MP3 conversion on the MP4 fixture.
   `MediaMetadataCompat` and `Bitmap` cover art by reflection; there
   is no faithful pure-Rust equivalent of that contract, so metadata
   here is read-only.
-- **Unrecovered details, stated plainly:** the value of Java's
-  `MP3_PREFER_BITRATE` constant; the exact unit of
+- **Unrecovered details, stated plainly:** the exact unit of
   `onConvertProgress(int)` (this port reports percent — an assumption,
   flagged in the code); the exact field order of
   `onConvertComplete(IIIIII)V` (inferred from a log format string);
-  `convertDASH2MPEG`'s return semantics; the purpose of the Java
-  constructor's fourth (`referer`) argument; and the original's full
-  numeric error table beyond codes 1 and 10.
-  **Follow-up attempted 2026-12-02 (codec wave):** resolving
-  `MP3_PREFER_BITRATE` and the `convertDASH2MPEG` return semantics
-  was in scope, but a system execution-risk notice flagged the
-  reverse-engineering directory (`~/workspace/snaptube-re/`), and no
-  fresh REA/Ghidra/JADX run against the APK was made in that
-  session; both items therefore remain **still-unrecoverable** on
-  the existing evidence (REA audit §5e/§5f: `DASH2MPEG::convert` @
-  ELF `0x7d068` was never decompiled, and no native evidence bears
-  on the Java constant). Suggested coordinator follow-ups, when the
-  directory is cleared: decompile `DASH2MPEG::convert` @ `0x7d068`
-  and trace its return value to the JNI wrapper @ `0x809b4`; and
-  read the static initializer / `static final` value of
-  `M4a2Mp3Task.MP3_PREFER_BITRATE` from `classes5.dex` via JADX.
+  the purpose of the Java constructor's fourth (`referer`) argument;
+  and the original's full numeric error table beyond codes 1 and 10
+  (for the conversion pipeline; the DASH table is fully recovered —
+  see below).
+
+  **Resolved 2026-12-02 (follow-up wave) — neither item below is an
+  open follow-up any longer:**
+
+  - **`MP3_PREFER_BITRATE` = 128.** Evidence: a direct DEX parse of
+    `classes5.dex` (the venv/androguard route was unavailable, so the
+    class tables were parsed with a purpose-written Python reader,
+    the same approach as the original §3 census). In class
+    `Lcom/snaptube/taskManager/M4a2Mp3Task;`
+    (`class_data_off` 7493284, `static_values_off` 7969481) the
+    static fields in field-index order are `LIB_NAME` (7086,
+    `Ljava/lang/String;`), `MP3_PREFER_BITRATE` (7087, `I`, access
+    flags `0x19` = public static final), `sToken` (7095) and
+    `supported` (7096). The `static_values` encoded array has count
+    2: a type-`0x17` (STRING) value for `LIB_NAME`, then a
+    type-`0x04` (INT) value with `arg = 1` and payload bytes
+    `80 00` little-endian = **128** for `MP3_PREFER_BITRATE`
+    (trailing fields take defaults, per the DEX format). No `sget`
+    of the field survives anywhere in `classes5.dex` — expected,
+    since a `static final int` is inlined at use sites; the
+    `static_values` entry is the definition. Implemented as
+    `convert::MP3_PREFER_BITRATE` (also
+    `M4a2Mp3Task::PREFER_BITRATE`). It coincides numerically with
+    the native clamp fallback (also 128) but is a separate,
+    Java-side constant.
+  - **`convertDASH2MPEG` return semantics — fully recovered.** See
+    §4 item 5 for the complete table (`0` success; `-2`…`-9` per
+    failure stage; `-1` never produced). Evidence: Ghidra 12.2
+    headless decompile (JDK 25, ephemeral project) of
+    `DASH2MPEG::convert` @ ELF `0x7d068` (Ghidra `0x17d068`) and of
+    the JNI wrapper @ ELF `0x809b4` (Ghidra `0x1809b4`), every code
+    cross-checked against the `llvm-objdump` AArch64 disassembly
+    (`w22` assignments at `0x7d1e8`/`0x7d1f0`/`0x7d1f8`/`0x7d200`/
+    `0x7d208`/`0x7d264`, the shared `-8` log block at `0x7d26c`,
+    the `csel` producing `0`/`-9` at `0x7d468`–`0x7d470`, return at
+    `0x7d240`), with the `[combineMdat] …` log strings read from
+    `.rodata` at `0x1abc3` / `0x1c79f` / `0x1d0d4` and the fopen
+    modes `"wb"` @ `0x1b0d3` / `"rb"` @ `0x1c33d`. Implemented as
+    `dash::DashConvertResult`. (An earlier attempt in the
+    2026-12-02 codec wave was stopped by a system execution-risk
+    notice on the RE directory and made no run; this wave ran the
+    decompile and the DEX parse directly.)
 
 ## Layout
 

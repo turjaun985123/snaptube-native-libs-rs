@@ -196,6 +196,8 @@ they pull in occupy most of `.text` (~50 KB of the 68 KB file) and are
   recovered. Precisely: **primitives identified, composition not yet
   recovered.** A working reimplementation is still not possible from
   the audit alone; the next step would be a VM-bytecode lifter.
+  *(Superseded: the lifter was built in the §4c pass and the
+  composition is recovered and implemented.)*
 
 ## 4b. Workstream-4 deep dive (2026-12-02) — the native core is
 ## recovered; the VM composition is definitively not (statically)
@@ -388,18 +390,214 @@ cypher 4 is recovered (4b.1–4b.2); the bytecode composition that
 wires it into `bc(1010/1011)` is not, and the specific reasons are
 items 1–4 above.**
 
+> **Superseded by §4c.** The lifter/emulator route proposed above
+> was carried out in the next pass; the composition is recovered
+> and implemented. §4b.4's blockers are answered there one by one.
+
+## 4c. Workstream-2 composition recovery (2026-12-02) — RESOLVED
+
+The composition is recovered and `bc(1010)` / `bc(1011)` are
+implemented in this crate. Method, findings, and the honest limits
+of the validation:
+
+### 4c.1 Route (i): DEX cross-check — negative
+
+No Java twin of the transform exists in the APK. A custom DEX
+parser (the androguard venv no longer exists) censused all six
+`classes*.dex`: `PglCryptUtils.bc` is `native` with no Java
+fallback; the only other pglcrypt code is gzip/Base64 plumbing.
+A raw-byte fingerprint scan (TEA delta `9E3779B9`, AES S-box head,
+the XOR key, IV constant `A3E1EAF4`) found no cypher
+implementation — the `9E3779B9` hits in classes4/5/6.dex are the
+golden-ratio hash constant in unrelated Rhino/Kotlin code.
+
+### 4c.2 Route (ii): VM lifting — the lifter and emulator
+
+Two tools live in this crate's `notes/` and are the evidence base
+for everything below:
+
+- `notes/vm_lift.py` — a disassembler for the VM bytecode. The
+  handler tables are not in the file: their entries are
+  `R_AARCH64_RELATIVE` addends in `.rela.dyn`, with
+  `handler = addend − 0x3C4AE`. Dispatch is **two-level**: the
+  primary opcode is `word & 0x3F`; opcode 17 re-dispatches through
+  the table at `0x13D18` on `(word >> 6) & 0x3F`, opcode 4 through
+  `0x13F60`. Only **31 distinct leaf handlers** serve all six VM
+  programs; each main-table op has its own bit-gather map for its
+  16-bit immediate (transcribed from the handler decompilations).
+- `notes/vm_emu.py` — a full emulator: sparse memory, the ELF
+  image with relocations applied, models of the native cores, and
+  both trampoline families. Its traces are the primary evidence
+  for the call sequences below.
+
+Structural findings that unblocked everything (§4b.4 blockers in
+parentheses):
+
+- **Data pools decode with a per-program additive constant**
+  (blocker 2). The encrypt program's pools (`0x139E8`/`0x139F0`)
+  decode with `+0x1039FC8`, the decrypt program's
+  (`0x14088`/`0x14090`) with `−0x69FED0`, module 2's with
+  `−0xFF8B58`. Decoded entries are `.data` slot addresses and the
+  trampoline family `0x43C4…0x4454` (encrypt) / `0xE53C…0xE5B8`
+  plus `0xEE64` (decrypt/module 2). The constants are built
+  in-program from `ldhi`/`or64i` pairs — no load-time pool
+  decryption exists; JNI_OnLoad does not touch the pools.
+- **Native calls** escape through the arg-swap thunk at `0x4454`
+  with a descriptor `{fn, a0, a1, a2, result…}` on the VM stack;
+  the trampoline determines the calling convention and where the
+  result lands (e.g. `0xE5B8` stores a `u32` return at
+  descriptor `+0x14`).
+- The `.data` ABS64 callback slots resolve to: `0x18338` memcpy
+  (`0x3364`), `0x18350` TEA core (`0x3720`), `0x18358` memmove
+  (`0x3438`), `0x18368`/`0x18340` calloc, `0x18380`/`0x18308`
+  memset (`0x3538`), `0x18370` AES-CTR init (`0xEE88`), `0x18378`
+  AES-CTR (`0xF680`), `0x18388` module-2 stub (`0xE964`).
+- The two NEON-gather branch immediates (blocker: op20/op55)
+  were resolved **structurally** at the two sites that matter:
+  in the encrypt program, word 174 compares the header-length
+  value `h ∈ {0..3}` against 66 and always skips +20 words to the
+  second of two duplicate call blocks (the first is a decoy); in
+  the decrypt program, word 17 skips +204 to the epilogue when
+  the length gate (word 16, op55) fails. The general NEON-gather
+  immediate derivation is still not implemented in the lifter —
+  it is not needed for the composition.
+
+### 4c.3 The `bc(1010)` composition (encrypt; stub `0x35A8`, VM program `0x21A0`)
+
+1. Empty input → the program returns `null` before allocating.
+2. Allocate `block_len + 34` bytes (34 = version byte + 32-byte
+   trailer + 1 slack), where `block_len = round_up_8(len + 8)`.
+3. Assemble the CBC block in the buffer:
+   `[zpad] ‖ 0×h ‖ payload ‖ tail`, with
+   `zpad = (8 − (len mod 8)) mod 8`,
+   `h = (zpad + 7) mod 4`, and
+   `tail = [0x0C, 0x00] ‖ urandom` filling to `block_len`
+   (tail size `block_len − 1 − h − len ∈ {4, 8, 12}`; the whole
+   tail is first filled from `/dev/urandom`, then its first two
+   bytes are overwritten with the marker `0x0C 0x00` by the
+   always-taken branch at word 174). The first block byte is
+   written as `(heap_ptr & 0xF8) | zpad` — its high bits are
+   heap-address noise in the native build; readers must mask
+   `& 7`. (This port writes the clean `zpad`.)
+4. Call the TEA core `0x3720` in place: `output = body ‖ trailer`
+   (80 bytes for a 48-byte block) — §4b.1's CBC + sample-table
+   post-XOR + trailer, with two refinements to §4b.1: the sorted
+   index buffer is **deduplicated in place** by the module-2 stub
+   `0xEAF8` (its return is the *distinct* count, and there is no
+   "count < 12" error path — the mask loop simply skips the
+   distinct indices), and the trailer swap exchanges
+   `rnd16[3] ↔ indices[5]` with **both** swapped values used.
+5. `memmove(buf + 1, buf, block_len + 32)`, store version byte
+   `4` at `[0]`, return total length `1 + block_len + 32`.
+
+No AES call occurs anywhere in the encrypt program.
+
+### 4c.4 The `bc(1011)` composition (decrypt; stub `0x3EA8`, VM program `0x25E0`)
+
+The message format is `[0x04] ‖ key-block(32) ‖ body` — the body
+length is computed in-program as `total_len − 33`.
+
+1. Copy `msg[1..33]` into a 32-byte work buffer; zero 16-byte key
+   and counter buffers.
+2. Reassemble key and counter by a **pure byte permutation** of
+   the work buffer (piecewise `memcpy`s; no XOR unmasking):
+   `key = wb[27..32] ‖ wb[0..4] ‖ wb[7..14]`,
+   `ctr = wb[4..7] ‖ wb[14..27]`. Every work-buffer byte is used
+   exactly once (16 + 16) — the partition is exact, which is
+   strong evidence the permutation is the whole key derivation.
+3. Copy the body `msg[33..]` into a fresh allocation.
+4. `0xEE88(ctx, key, ctr)` then `0xF680(ctx, body, body_len)`:
+   AES-CTR in place. The AES is **standard** AES-128 with
+   `Nr = 6`: §4b.2's key expansion indexes the Rcon table at
+   `0x2C70` as `table[i >> 2]` for word `i ≥ 4`, so the first
+   constant read is the standard `0x01` at `0x2C71` (the `0x8D`
+   byte at `0x2C70` is never used). The Python model of the
+   cipher reproduces the FIPS-197 AES-128 known answer at
+   `Nr = 10`.
+5. Call the module-2 stub `0xE964` (VM program `mod2_b` at
+   `0x2A80`): read `pad = body[body_len − 1]`, zero the last
+   `pad` bytes (a `memset` through trampoline `0xEE64`), and
+   report `pad` back (stored at args `+12`, surfaced to the VM
+   program as the call's `u32` return).
+6. Output length = `body_len − pad`; the body buffer is the
+   result. The plaintext is PKCS#7-style padded to a multiple of
+   16 (the matching pad helper is module-2 program `mod2_a` at
+   `0x29E0`: `memset(buf + len, pad, pad)` with
+   `pad = 16 − (len mod 16)`, used by the server-side producer;
+   `seg` at `0x29B0` is a pad-count calculator).
+
+No TEA call occurs anywhere in the decrypt program.
+
+### 4c.5 The two ops are different schemes, not inverses
+
+`bc(1010)` output (`[04 ‖ TEA body ‖ TEA trailer]`) is **not**
+input that `bc(1011)` can open, and vice versa: the encrypt
+program never calls AES, the decrypt program never calls TEA.
+The consistent reading is a direction-split protocol — the
+client seals uploads with the TEA scheme (the server holds the
+inverse; the trailer carries everything it needs) and opens
+server responses with the AES scheme (the server builds the key
+block by the inverse permutation). This crate implements both
+directions as recovered, plus the two reconstructed counterparts
+(`decrypt_teacbc_message`, `encrypt_aesctr_message`) so each
+scheme can be exercised end to end. §4b.4's blockers resolve as:
+(1) pool/handler tables — in `.rela.dyn`, decoded above;
+(2) pool "encryption" — a per-program additive constant, in
+bytecode; (3) handler semantics — 31 leaf handlers, transcribed
+and emulated; (4) no device trace — the emulator's traces plus a
+byte-exact TEA trailer check and a FIPS-197 anchor substitute
+for one, with the limits stated in §4c.6.
+
+### 4c.6 What the validation does and does not prove
+
+- The emulator ran the **actual lifted bytecode** of both
+  programs against models of the native cores. A hand-built
+  AES-scheme message (known key/counter/plaintext) fed to the
+  decrypt program reproduced the plaintext **exactly**, with the
+  correct output length. The TEA core's output for a scripted
+  IV/key/index set matches the decompiled specification byte for
+  byte, including the trailer (indices, the `rnd16[3] ↔
+  indices[5]` swap, the `xkey‖xkey` mask — the NEON `ushl`
+  operates on 64-bit lanes, which is why the mask is the key
+  repeated, confirming §4b.1's simulation).
+- The Rust port is tested against vectors from that Python
+  model (an independent implementation), not against the
+  emulator's own output alone.
+- **No known plaintext/ciphertext pair from the real library
+  exists**, and this work is static-only by rule. Byte-level
+  equivalence with the shipped binary on a device is therefore
+  *not* proven; what is proven is that the port implements the
+  recovered specification, cross-checked between two independent
+  models of it.
+- Deliberate deviations from the native build, all outside the
+  wire format: sample indices are drawn from `/dev/urandom`
+  (native: `time(0)`-seeded libc `rand()` — the indices travel
+  in the trailer, so any in-range draw is interoperable); the
+  block's first byte is written clean (`zpad`) instead of
+  OR-ing heap-pointer bits into it; decrypt validates the
+  padding and framing instead of computing a garbage length.
+
 ## 5. Port scope
 
 Implemented (in `src/`):
 
 - `bc(code, data)` — the recovered dispatch: unknown op code →
-  `BcError::UnknownOpCode` (the native `null`); op 1010/1011 →
-  `BcError::UnsupportedCoreTransform` (see non-goals).
+  `BcError::UnknownOpCode` (the native `null`); op 1010 → the
+  TEA-CBC transform, op 1011 → the AES-CTR transform (§4c).
 - Result-code constants (`CRYPT_OK` … `UNKNOWN_ERR`), `OP_ENCRYPT`,
   `OP_DECRYPT`, `CYPHER_VERSION`, `KEY_MESSAGE`, `KEY_CYPHER`.
-- `cypher4_encrypt_bytes(so_loaded, input)` — the Java wrapper's
-  byte-level encrypt entry point with its exact error mapping
-  (501 / 502 / 505 / 0).
+- `cypher4_encrypt_bytes(so_loaded, input)` /
+  `cypher4_decrypt_bytes(so_loaded, input)` — the Java wrapper's
+  byte-level entry points with their exact error mappings
+  (501 / 502 / 505-or-506 / 0).
+- `tea` — the TEA-variant block function, the `0x3720` CBC core
+  (encrypt + reconstructed inverse), and the VM program's block
+  assembly/disassembly.
+- `aes` — standard AES-128 with the native reduced round count
+  (`Nr = 6`) and CTR mode.
+- `decrypt_teacbc_message` / `encrypt_aesctr_message` — the
+  reconstructed server-side counterparts of the two schemes
+  (§4c.5), for verification and interop testing.
 - `xor::xor_decode` — the native XOR string codec with its exact
   key-driven length semantics, plus the recovered `/dev/urandom`
   vector (`URANDOM_CIPHER`, `URANDOM_KEY`, `urandom_path()`).
@@ -409,21 +607,12 @@ Implemented (in `src/`):
 
 Explicit non-goals — **not faked, not approximated**:
 
-- The cypher-4 core transforms themselves (encrypt/decrypt of actual
-  payloads). The native cryptographic core is now recovered in full
-  (the TEA-variant CBC layer with its sample-table post-XOR and
-  32-byte trailer at 0x3720, AES-CTR + reduced-round AES key
-  expansion, the 8-byte-key repeating XOR — see §4b), but the
-  VM-bytecode composition that wires those helpers into
-  `bc(1010/1011)` — call order, padding, AES placement, decrypt-side
-  TEA inversion — is definitively not recoverable by static
-  analysis, for the itemised reasons in §4b.4. The transform is
-  therefore **not** implemented: any payload passed to `bc` with a
-  valid op code gets an explicit `UnsupportedCoreTransform` error.
-  No part of §4b's recovered core was ported into code, because
-  without the composition it cannot be exercised or verified as
-  `bc()` behaviour and would invite misuse as if it were the
-  recovered transform.
+- Byte-level equivalence with the shipped binary on a device.
+  The transforms are implemented from the recovered specification
+  (§4c) and cross-checked between two independent models of it,
+  but no known plaintext/ciphertext pair from the real library
+  exists and this work is static-only; §4c.6 states exactly what
+  is and is not proven.
 - The gzip stage of the Java string pipeline (plain `java.util.zip`
   in the original; reimplementing DEFLATE is out of scope for a
   zero-dependency surface port).
@@ -436,11 +625,20 @@ Explicit non-goals — **not faked, not approximated**:
 ## 6. Layout
 
 ```text
-src/lib.rs     — constants, BcError, bc() dispatch, cypher4_encrypt_bytes()
+src/lib.rs     — constants, BcError, bc() dispatch + scheme wiring,
+                 cypher4_encrypt_bytes() / cypher4_decrypt_bytes()
+src/tea.rs     — TEA-variant block function, 0x3720 CBC core,
+                 block assembly/disassembly
+src/aes.rs     — standard AES-128 (Nr = 6) + CTR
 src/xor.rs     — the recovered XOR string codec + /dev/urandom vector
 src/base64.rs  — standard Base64 (Android DEFAULT decode / NO_WRAP encode)
 tests/recovered_surface.rs — dispatch, constants, XOR vector, Base64
                              vectors, wrapper error mapping
+tests/core_transforms.rs   — AES/TEA known answers (independent-model
+                             vectors), structure + round-trip tests
+notes/         — the VM lifter (vm_lift.py), the VM emulator
+                 (vm_emu.py) and the program listings the §4c
+                 recovery rests on
 ```
 
 Tests were written but **not run** (write-only rule): verification

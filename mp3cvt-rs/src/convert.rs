@@ -34,6 +34,25 @@ use std::sync::{Arc, Mutex, OnceLock};
 use crate::error::{CvtResult, Error};
 use crate::mp4;
 
+/// Java's `M4a2Mp3Task.MP3_PREFER_BITRATE` — the Java layer's
+/// preferred MP3 bitrate (kbps), declared
+/// `public static final int` (access flags `0x19`).
+///
+/// **Value recovered 2026-12-02** from `classes5.dex`: in class
+/// `Lcom/snaptube/taskManager/M4a2Mp3Task;` the field (field_ids
+/// index 7087, type `I`) is the second entry of the class's
+/// `static_values` encoded array (`static_values_off` 7969481,
+/// count 2, in field-index order after `LIB_NAME`); its
+/// `encoded_value` is type `0x04` (INT), `arg = 1`, payload bytes
+/// `80 00` little-endian = **128**. (A `static final int` is inlined
+/// by the compiler at use sites, so no `sget` of the field survives
+/// in the DEX — the `static_values` entry is the definition.)
+///
+/// It is numerically equal to [`DEFAULT_BITRATE_KBPS`] but is a
+/// distinct constant: this one is the Java task's preference, the
+/// other is the native clamp's fallback.
+pub const MP3_PREFER_BITRATE: i32 = 128;
+
 /// Default MP3 bitrate (kbps) in the original, and the fallback used
 /// whenever the requested bitrate is outside the accepted range.
 pub const DEFAULT_BITRATE_KBPS: i32 = 128;
@@ -291,6 +310,11 @@ pub struct M4a2Mp3Task {
 }
 
 impl M4a2Mp3Task {
+    /// Mirror of the Java `public static final int
+    /// MP3_PREFER_BITRATE` field (value recovered from
+    /// `classes5.dex`; see [`MP3_PREFER_BITRATE`]).
+    pub const PREFER_BITRATE: i32 = MP3_PREFER_BITRATE;
+
     /// Constructor argument order matches the Java constructor
     /// `(Ljava/lang/String;Ljava/lang/String;ILjava/lang/String;)V` —
     /// the fourth Java argument is a `referer` string whose native use

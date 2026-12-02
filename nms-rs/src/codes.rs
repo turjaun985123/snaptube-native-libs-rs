@@ -75,8 +75,12 @@ pub const META_171: i32 = 171;
 /// `meta(172, null, null)` as a `String` — the device boot id.
 pub const BOOT_ID: i32 = 172;
 /// Called from `com.pgl.ssdk.ap.a(int, byte[])` with the byte array.
-/// (`ap` is one of the SSDK's report/transport helpers; the native
-/// semantics are not recoverable beyond the call site.)
+/// (`ap` is one of the SSDK's report/transport helpers.)
+/// Workstream-3 recovery: `FUN_001361f4` parses the `byte[]` with
+/// the protobuf-style unpack in [`crate::proto`] and returns
+/// `Integer(0)` when the parsed field id 3 (message `+0x20`) is
+/// zero, `Integer(-1)` otherwise and on any failure — implemented
+/// in `recovered::RecoveredBackend`.
 pub const META_223: i32 = 223;
 /// Backs the public `PglSSManager.getFeatureHash(String, byte[])`:
 /// `com.pgl.ssdk.ces.b.a(String, byte[])` returns
@@ -85,6 +89,12 @@ pub const META_223: i32 = 223;
 /// byte payload.
 pub const FEATURE_HASH: i32 = 224;
 /// Called from `com.pgl.ssdk.a4.a(byte[])` with the byte array.
+/// Workstream-3 recovery: `FUN_00128d68` parses the `byte[]`
+/// ([`crate::proto`]), and when field id 3 is zero extracts the
+/// token string from the nested message inside field id 6,
+/// caches/persists it and returns it as a `String` (or
+/// `Integer(0)` when unchanged) — implemented in
+/// `recovered::RecoveredBackend`.
 pub const META_302: i32 = 302;
 /// Called from `com.pgl.ssdk.a4.a()` (whose result is a `String`;
 /// `a4` is the SSDK token holder — `reportNow` consults it before
@@ -109,7 +119,10 @@ pub const META_303: i32 = 303;
 /// version strings), `222` increments a counter and trampolines
 /// with the first two elements of an `Object[]` argument, and
 /// `200` / `601` reach no distinct work state (reserved/no-op in
-/// this build). None of these is implemented — see README.
+/// this build). Workstream 3 (2026-12-02) fully recovered and
+/// implemented `154`, `156`, and `162` (exact runtime inputs
+/// pinned — see `recovered`); the rest are not implemented — see
+/// README.
 pub const META_154: i32 = 154;
 /// See [`META_154`].
 pub const META_155: i32 = 155;

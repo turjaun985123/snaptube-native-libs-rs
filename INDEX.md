@@ -26,6 +26,24 @@ The only items left open are the two evidence-documented unknowns
 (pglarmor composition, residual nms opcodes) — see the rows and the
 "Still open" section below.
 
+**Unknowns wave (2026-12-02):** the open list was attacked head-on.
+**pglarmor composition — RESOLVED:** a VM lifter/emulator
+(`pglarmor-rs/notes/`) decoded both `bc()` programs; ops 1010/1011 are
+two *different* schemes (1010 = TEA-variant CBC assembly, 1011 =
+AES-128-CTR, Nr = 6) and both are now implemented with model-vector and
+round-trip tests (README §4c; no known plaintext/ciphertext pair exists,
+so device-equivalence is stated as unproven). **nms — 5 more opcodes
+implemented** (223, 302 via the recovered protobuf-c-style parser
+`FUN_0012667c`; 154/156/162 pinned to their exact slot/property/proc
+inputs); only 224 remains (see "Still open"). **mp3cvt leftovers —
+RESOLVED:** `MP3_PREFER_BITRATE` = 128 (DEX `static_values` of
+`M4a2Mp3Task`) and `convertDASH2MPEG` return semantics pinned
+(0 = success, −2..−9 = failure stages; Ghidra decompile of
+`DASH2MPEG::convert` @0x7d068). **mmkv tombstone — CLOSED, Verdict A:**
+the tombstone exists (singular remove appends an empty-value record;
+plural remove deletes by full write-back), traced in Ghidra and
+implemented (README §3.3).
+
 All crates: pure Rust, `#![forbid(unsafe_code)]`, zero external dependencies.
 Each crate's `README.md` is its RE report: vendor/purpose, JNI exports with
 addresses, Java/Kotlin calling classes recovered from the dex, what the port
@@ -42,9 +60,9 @@ recovered from evidence is stated as such in the README — never guessed.
 | 6 | libdaemon_api21.so | 9,928 | SnapTube ads keeper — MarsDaemon API≥21 variant: mutual flock + indicator-file handshake + inotify | [daemon-rs](daemon-rs/) | **Functional** — real lifecycle via `std::process::Command` + lock file + indicator-file handshake (polling instead of inotify, documented); kill only as documented opt-in | CI GREEN (run 46823063591) |
 | 7 | libbuffer_pgl.so | 9,000 | ByteDance Pangle / GeckoX — mmap- and memory-backed file buffers (**no Java caller in this APK** — inert cargo) | [buffer-pgl-rs](buffer-pgl-rs/) | Functional-equivalent (mmap modelled with write-back-on-flush; gap documented) | CI GREEN (run 46804913244) |
 | 8 | libfile_lock_pgl.so | 6,312 | ByteDance Pangle / GeckoX — POSIX **fcntl** record locks (proven not flock) for `geckox.utils.FileLock` | [file-lock-pgl-rs](file-lock-pgl-rs/) | **Functional** — faithful in-process fcntl byte-range model + inter-process whole-file locks via std `File::lock` (mapping/limits documented; byte-range inter-process stays model-only) | CI GREEN (run 46823063591) |
-| 9 | libpglarmor.so | 68,776 | ByteDance Pangle — "cypher 4" payload encryption core (`PglCryptUtils.bc`: 1010 encrypt / 1011 decrypt) | [pglarmor-rs](pglarmor-rs/) | API-level — completion wave fully specified the native cores (encrypt core @0x3720, TEA variant, AES-CTR layer, VM ISA) but the **composition lives only in bit-permuted VM bytecode**; closed as evidence-documented unknown (README §4b), `bc()` stays explicitly Unsupported | CI GREEN (run 46823063591) |
-| 10 | libnms.so | 302,248 | ByteDance Pangle SSDK (`com.pgl.ssdk`) — device-signal/security collector behind `PglSSManager` (identified from evidence; acronym expansion not recovered) | [nms-rs](nms-rs/) | **Functional (partial)** — completion wave cracked the flattening (second string codec is RC4; body-entry token `38816`): **20 opcodes implemented** in `RecoveredBackend`; residue (bitmask collectors, codes blocked on an unrecovered byte-format parser / second flattened core) documented per-opcode | CI GREEN (run 46823063591) |
-| 11 | libmmkv.so | 597,000 | Tencent MMKV v1.3.14 — mmap key-value store (append log + CRC + MiniPB varint) | [mmkv-rs](mmkv-rs/) | **Functional** — format core + **AES-128-CFB encryption** (mode pinned from the binary's crypter: raw key truncated/zero-padded to 16 B, no KDF; IV in meta @12..28) with cryptKey/reKey; tombstone encoding remains design-level (documented) | CI GREEN (run 46823063591) |
+| 9 | libpglarmor.so | 68,776 | ByteDance Pangle — "cypher 4" payload encryption core (`PglCryptUtils.bc`: 1010 encrypt / 1011 decrypt) | [pglarmor-rs](pglarmor-rs/) | **Functional** — composition **recovered by VM lifting** (unknowns wave, README §4c): 1010 and 1011 are two different schemes, not inverses — 1010 assembles a padded block and runs the TEA-variant core @0x3720, 1011 unpacks a key-block by pure byte permutation and runs AES-128-CTR (Nr = 6) @0xF680; both implemented with round-trip + model-vector tests; no known pair exists, so device-equivalence is stated as unproven | CI GREEN (run 46823063591) |
+| 10 | libnms.so | 302,248 | ByteDance Pangle SSDK (`com.pgl.ssdk`) — device-signal/security collector behind `PglSSManager` (identified from evidence; acronym expansion not recovered) | [nms-rs](nms-rs/) | **Functional (partial)** — **25 opcodes implemented** in `RecoveredBackend`: unknowns wave decompiled the parser `FUN_0012667c` (protobuf-c-style) resolving 223/302, and pinned the bitmask collectors 154/156/162 to their exact slot/property/`/proc` inputs; only opcode 224 remains unimplemented — its composition is now fully lifted (wyhash-variant feature hash → nested-VM TEA-family encryption → base64 String) but a faithful port is blocked on the untranscribed cipher rounds inside the nested program plus two runtime inputs (Java `njss` callback result, syscall-402 device buffer) that do not exist statically (README residue row) | CI GREEN (run 46823063591) |
+| 11 | libmmkv.so | 597,000 | Tencent MMKV v1.3.14 — mmap key-value store (append log + CRC + MiniPB varint) | [mmkv-rs](mmkv-rs/) | **Functional** — format core + **AES-128-CFB encryption** (mode pinned from the binary's crypter: raw key truncated/zero-padded to 16 B, no KDF; IV in meta @12..28) with cryptKey/reKey; **tombstone encoding binary-evidenced and implemented** (unknowns wave: singular remove appends an empty-value tombstone via `FUN_00150460`/`appendDataWithKey`; plural remove = full write-back; load erases zero-length values — README §3.3) | CI GREEN (run 46823063591) |
 | 12 | libzstd-jni-1.5.7-11.so | 603,960 | luben zstd-jni — Zstandard 1.5.7 JNI binding (148 JNI exports catalogued) | [zstd-jni-rs](zstd-jni-rs/) | **Functional** — full decompression incl. FSE + Huffman literals + sequence execution (real-zstd fixtures round-trip byte-exact); compression stays Raw/RLE; dictionaries/streaming out of scope | CI GREEN (run 46823063591) |
 | 13 | libcrashlytics.so | 195,568 | Firebase Crashlytics 3.2.0 — in-process JNI client (`external_api_*`) | [crashlytics-rs](crashlytics-rs/) | **Functional** (one crate for all four libs: report DB model, minidump container, session state + **panic-hook crash capture** writing recovered-style artifacts + handler CLI; signal/ptrace capture is the documented platform boundary — needs unsafe, deliberately not done) | CI GREEN (run 46823063591) |
 | 14 | libcrashlytics-common.so | 755,864 | Google Crashpad (vendored) — handler server, minidump writer, upload | [crashlytics-rs](crashlytics-rs/) | API-level (same crate) | CI GREEN (run 46804913244) |
@@ -65,28 +83,24 @@ recovered from evidence is stated as such in the README — never guessed.
 
 ## Still open (evidence-documented unknowns only)
 
-- **pglarmor composition** — the native encrypt/AES cores are fully
-  specified (README §4b), but how the VM bytecode composes them (call
-  order, padding, KDF) is encoded in per-opcode bit-permuted operands
-  across ~116 MBA-obfuscated handlers, the VM data-pool addends are not
-  image pointers, no native TEA decrypt exists to mirror, and no
-  plaintext/ciphertext pair exists anywhere to validate against.
-  Recovering it is a dedicated VM-lifter project or needs dynamic
-  instrumentation (impossible here: arm64 bionic `.so`, static-only RE).
-- **nms residual opcodes** — 20 opcodes are implemented; the rest are
-  blocked on two named artifacts: the unrecovered byte-format parser
-  `FUN_0012667c` (codes 223/302) and a second flattened core
-  `FUN_0012b4f4` (code 224), plus runtime bitmask collectors (154/156/162)
-  whose semantics are environment-dependent. Per-opcode status is in the
-  crate README.
-- **mp3cvt RE leftovers** — Java's `MP3_PREFER_BITRATE` value and
-  `convertDASH2MPEG` return semantics were not re-attempted this wave
-  (the worker hit an execution-risk flag on the RE directory and stopped
-  RE work there); suggested follow-ups are recorded in the crate README
-  (decompile `DASH2MPEG::convert` @ ELF 0x7d068; JADX static read of
-  `M4a2Mp3Task.MP3_PREFER_BITRATE`). The codecs themselves do not depend
-  on either value.
-- **mmkv tombstone encoding** — the remove path operates on in-memory
-  dictionaries with no observable empty-value append in the traced code;
-  the empty-payload tombstone rule remains labelled public-design
-  knowledge, not binary evidence (README §3.3).
+- **nms opcode 224** — the last unimplemented opcode. The unknowns wave
+  lifted its VM program end-to-end (same VM family as pglarmor; the
+  pglarmor lifter adapted directly): 224 computes a feature hash —
+  integrity bitmask + wyhash-variant keyed hash over a String and a
+  byte[] — assembles an 81-byte work buffer, then a nested VM program
+  PKCS#7-pads it to 96 bytes, encrypts it with a TEA-family cipher
+  (`FUN_0012a380`, 256-bit selected), base64-encodes it and returns it
+  as a String. A faithful port is blocked on: (1) the cipher rounds and
+  key-buffer construction inside the nested program are identified but
+  not yet transcribed instruction-by-instruction; (2) two inputs do not
+  exist statically — the Java-side `njss(0, null)` callback result and
+  the syscall-402 device-state buffer — so even a transcribed cipher
+  could not reproduce device outputs from this APK alone. An approximate
+  port would emit wrong hashes, so 224 stays unimplemented, with the
+  full evidence chain in the crate README and `nms-rs/notes/`.
+- **pglarmor validation limit (caveat, not an unknown)** — both `bc()`
+  schemes are implemented and validated against an independent Python
+  model of the lifted bytecode (round trips, FIPS-197 anchor), but no
+  real plaintext/ciphertext pair from a device exists in this
+  environment, so byte-equivalence with the shipped binary on-device is
+  stated as unproven in README §4c.6.

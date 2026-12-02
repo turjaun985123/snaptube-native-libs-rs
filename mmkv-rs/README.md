@@ -155,7 +155,9 @@ total_len   := len(key_field) + len(value_field)
 ```
 
 Semantics on replay: later entries win; an entry with an **empty
-value payload is a tombstone** that deletes the key.
+value payload is a tombstone** that deletes the key — now
+**binary-evidenced on both the write and the load side** (see the
+closed tombstone verdict in §3.3).
 
 Value payloads:
 
@@ -241,8 +243,10 @@ valid entry prefix and truncate) or `Recovery::Discard` (start empty).
 **Known from the public MMKV design** (consistent with all of the
 above, but *not* independently re-derived from this stripped binary):
 the exact entry framing of §3.1 (total-length prefix + two
-length-delimited fields), the tombstone-by-empty-value rule, and the
-payload codings of §3.1. The field layout of §3.2 through
+length-delimited fields) and the payload codings of §3.1. (The
+tombstone-by-empty-value rule was in this list until the tombstone
+wave of 2026-12-02 re-derived it from the binary — see below.) The
+field layout of §3.2 through
 `actual_size` has since been re-derived from the binary by the REA
 audit (see §3.2); the offsets of `flags` and the last-confirmed pair
 remain public-design placement, not binary-derived.
@@ -255,16 +259,68 @@ encoders. Those are documented gaps, not guesses dressed as facts.
 (The AES mode and key handling *were* recovered in the encryption
 wave — see §2.)
 
-**Tombstone / per-type attempt (encryption wave, 2026-12-02):**
-- *Tombstone:* the null-value path of `encodeBytes` calls
-  FUN_00140f68 (ELF `0x40f68`); its disassembly shows it operating on
-  the in-memory dictionaries (plain dict @ this+0xe0, crypto dict @
-  this+0xc8) and delegating to FUN_00150460 — it does **not**
-  observably append an empty-value entry in that function, so the
-  on-disk tombstone encoding is **still not directly observed**.
-  This port keeps the public-design rule (empty value payload on
-  replay = deletion; `remove` appends an empty-payload entry),
-  labelled as design knowledge, not binary evidence.
+**Tombstone — CLOSED, binary-evidenced (tombstone wave,
+2026-12-02).** The question left open by the encryption wave and by
+REA-audit item A14 is settled: **a tombstone record exists, and it
+is an entry for the key with a zero-length value field** — but only
+the *singular* remove path appends one; the *plural* path deletes
+by full write-back. The traced chain (ELF vaddrs; Ghidra 12.2
+decompilation of this exact binary, driven headless — the REA CLI's
+compiled runtime was unavailable in that session, so the same
+Ghidra provider REA wraps was called directly):
+
+- *Entry points.* The C-API exports `removeValueForKey` @ `0x3df58`
+  and `removeValuesForKeys` @ `0x3e0ac` both funnel into the
+  core below; the null-value branch of `encodeBytes` @ `0x3cf8c`
+  (a `set` with a null value) lands in the same core.
+- *Singular remove core* FUN_00140f68 (ELF `0x40f68`): takes the
+  thread lock, calls `checkLoadData` (FUN_0014d708), delegates to
+  FUN_00150460 (ELF `0x50460`), unlocks. FUN_00150460 looks the key
+  up in the live dictionary (plain dict, or the crypto dict when a
+  crypter exists at this+0xc0); **only if the key is present** it
+  appends — with the statically-constructed *empty* buffer as the
+  value — and only then erases the dictionary node (node extract +
+  `operator_delete`, or erase-by-key FUN_001507cc / FUN_00150734).
+  The append is `appendDataWithKey` FUN_00150864 (ELF `0x50864`)
+  in every branch: the crypto branch calls it directly; the plain
+  branch calls it through FUN_0014ff80 (ELF `0x4ff80`, which builds
+  the key's MMBuffer and forwards) or FUN_001501ec (ELF `0x501ec`,
+  which rebuilds the key MMBuffer from the dictionary node's stored
+  file position and forwards). The appended bytes are therefore
+  exactly §3.1's framing with `value_len = 0`:
+  `varint total_len, varint key_len, key bytes, 0x00`. That is the
+  tombstone. (The encryption wave stopped one level too high: the
+  append lives in FUN_00150460's callees, not in FUN_00140f68
+  itself.)
+- *Plural remove core* FUN_001432b4 (ELF `0x432b4`, called by
+  `removeValuesForKeys` with the key vector): a **one-element**
+  vector delegates straight to FUN_00140f68 — the tombstone path
+  above. With **two or more** keys it appends *nothing*: it erases
+  each present key's node from the dictionary in memory, and if at
+  least one key was actually removed it calls `fullWriteback`
+  FUN_0014cd5c (ELF `0x4cd5c`), which serialises **only the live
+  dictionary** (total size summed over live nodes) and rewrites
+  the file through FUN_0014e5cc / `expandAndWriteBack`
+  FUN_0014e3e0 — deleted keys are simply absent from the rewritten
+  log. The same live-only rewrite is what a full write-back always
+  does, so tombstones never survive one.
+- *Load side.* `loadFromFile` FUN_0014c3dc clears the dictionary
+  and replays the region through the MiniPBCoder map decode, whose
+  inner loop is FUN_00159d18 (ELF `0x59d18`): per entry it reads
+  the key field, then the value field's position/length; **if the
+  value length is 0 it finds the key in the map and erases it**
+  (node extract + delete), otherwise it inserts/assigns the
+  (offset, length) pair. So a tombstone in the log deletes the key
+  on load, exactly as §3.1 states.
+
+  Port consequences (this wave): `remove` already appended the
+  empty-payload entry and replay already treated it as a deletion —
+  both are now evidence-backed, and byte-level tests pin them.
+  `remove_many` was changed to mirror the native split: one key →
+  tombstone append; ≥ 2 keys → in-memory erase + full write-back
+  with no tombstone entries (no write at all when none of the keys
+  is present).
+
 - *Per-type payloads:* only the Bytes path was traced end-to-end in
   the REA audit (A11). The bool/i32/i64/f32/f64 codings in §3.1
   remain public-design knowledge, consistent with the MiniPB
@@ -370,7 +426,11 @@ kv.sync()?;
 - `src/lib.rs`: hand-computed entry framing (`"a" → bool true` =
   `04 01 61 01 01`), replay later-wins + tombstone.
 - `tests/integration.rs`: per-type round-trips, persistence across
-  reopen, append/replay, remove/clear, byte-level format (header,
+  reopen, append/replay, remove/clear, tombstone verdict tests
+  (singular remove appends the exact tombstone bytes and replays as
+  a deletion; a hand-built log with an empty-value entry loads as
+  deleted; `remove_many` with ≥ 2 keys full-write-backs with no
+  tombstone entries, with 1 key it appends one), byte-level format (header,
   entry bytes, meta CRC/actual-size offsets), CRC corruption
   detection, recover-prefix, encrypted-store rejection, type
   mismatch, compaction, default instance id.
@@ -387,6 +447,24 @@ kv.sync()?;
   opened with a key, plaintext stores byte-unaffected.
 
 ## 8. Changelog
+
+- **Tombstone wave — tombstone question CLOSED (verdict: it
+  exists).** Ghidra decompilation of the remove + write-back +
+  load paths (full evidence chain in §3.3): the singular remove
+  (FUN_00140f68 → FUN_00150460) appends an empty-value entry via
+  `appendDataWithKey` FUN_00150864 before erasing the key in
+  memory, and the load-side map decode FUN_00159d18 erases a key
+  whose value length is 0. The plural remove (FUN_001432b4)
+  appends nothing for ≥ 2 keys — it erases in memory and calls
+  `fullWriteback` FUN_0014cd5c, which rewrites the file from the
+  live dictionary only; a one-element plural remove delegates to
+  the singular tombstone path. **Behaviour change:** `remove_many`
+  now mirrors that split (1 key → tombstone append; ≥ 2 keys →
+  erase + full write-back, no tombstones; no-op when no listed key
+  is present) instead of appending one tombstone per key. The
+  on-disk replay result is unchanged. New tests pin the tombstone
+  bytes, the hand-built-log load handling, and both `remove_many`
+  shapes.
 
 - **Encryption wave — AES-128-CFB-128 ported (breaking-ish).**
   The §2 "AES not implemented" decision is reversed on new

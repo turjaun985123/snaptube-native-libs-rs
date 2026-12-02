@@ -18,8 +18,12 @@
 //! total_len   := len(key_field) + len(value_field)
 //! ```
 //! The log is append-only: setting a key appends a new entry, removing
-//! a key appends an entry with an *empty* value payload, and loading
-//! replays the log with later entries winning.
+//! a single key appends an entry with an *empty* value payload (a
+//! tombstone — binary-evidenced, see README §3.3), and loading
+//! replays the log with later entries winning and empty payloads
+//! deleting. Removing *several* keys at once instead erases them in
+//! memory and rewrites the whole file from the live map, exactly as
+//! the native `removeValuesForKeys` does.
 //!
 //! Value payloads (MiniPB coding):
 //! `bool` = varint32 0/1, `i32` = varint32, `i64` = varint64,
@@ -813,6 +817,11 @@ impl Mmkv {
     }
 
     /// Append a tombstone entry for `key` (Java `removeValueForKey`).
+    /// Binary-evidenced (README §3.3): the native singular remove
+    /// (FUN_00140f68 → FUN_00150460) appends an entry whose value
+    /// field is empty via `appendDataWithKey` (FUN_00150864) and only
+    /// then erases the in-memory map entry; the loader's map decode
+    /// (FUN_00159d18) treats a zero-length value as an erase.
     /// Removing an absent key is a no-op and appends nothing.
     pub fn remove(&mut self, key: &str) -> Result<()> {
         if self.map.contains_key(key) {
@@ -821,12 +830,32 @@ impl Mmkv {
         Ok(())
     }
 
-    /// Java `removeValuesForKeys`.
+    /// Java `removeValuesForKeys`. Mirrors the native split traced in
+    /// libmmkv.so (README §3.3): a **single** key delegates to the
+    /// singular remove (tombstone append, FUN_001432b4's one-element
+    /// fast path into FUN_00140f68); **two or more** keys are erased
+    /// from the in-memory map only and the file is then rewritten by
+    /// a full write-back of the live map (FUN_001432b4 →
+    /// `fullWriteback` FUN_0014cd5c), so no tombstone entries are
+    /// appended for them — deleted keys are simply absent from the
+    /// rewritten log. If none of the keys is present, nothing is
+    /// written (the native loop counts actual removals and only
+    /// write-backs when at least one key was removed).
     pub fn remove_many(&mut self, keys: &[&str]) -> Result<()> {
-        for k in keys {
-            self.remove(k)?;
+        match keys.len() {
+            0 => Ok(()),
+            1 => self.remove(keys[0]),
+            _ => {
+                let mut removed_any = false;
+                for k in keys {
+                    removed_any |= self.map.remove(*k).is_some();
+                }
+                if removed_any {
+                    self.compact()?;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Java `clearAll`: drop every key and reset the file to just the

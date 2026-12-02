@@ -1,0 +1,13 @@
+===== seg: 12 words @ 0x29b0
+   0  08004001  [op1      @0xc43c]  ld32s  r1, [r4 + 0]
+   1  007e2011  [op17.0   @0x535c]  asr32  r2, r1, 31
+   2  1081c1d1  [op17.7   @0x4ff0]  shr/ror32 dual (bit27=0) dst=2 a=2 b=28 c=0
+   3  10041cd1  [op17.51  @0x59d4]  add32  r2, r2, r1
+   4  1ff007fb  [op59     @0x9c6c]  add32  r3, r0, -16
+   5  10803291  [op17.10  @0x67d8]  and64  r2, r2, r3
+   6  08041b91  [op17.46  @0x5cf0]  sub32  r1, r2, r1
+   7  0810103b  [op59     @0x9c6c]  add32  r1, r1, 16
+   8  01041016  [op22     @0xcff4]  st32   [r4 + 4], r1
+   9  07c00791  [op17.30  @0x6c40]  jmpreg r31   ; escape: ==0x4454 native-call, ==LR exit
+  10  00000000  [op0      @0xb964]  ld32s  r0, [r0 + 0]   ; + side-store *r31ptr
+  11  00000000  [op0      @0xb964]  ld32s  r0, [r0 + 0]   ; + side-store *r31ptr

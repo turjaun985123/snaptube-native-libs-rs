@@ -1,0 +1,273 @@
+===== encrypt: 272 words @ 0x21a0
+   0  eebb07cf  [op15     @0x9868]  add64  r29, r29, -352
+   1  e01b579a  [op26     @0xcf1c]  st64   [r29 + 344], r31
+   2  c01b571a  [op26     @0xcf1c]  st64   [r29 + 336], r30
+   3  a01b539a  [op26     @0xcf1c]  st64   [r29 + 328], r23
+   4  801b531a  [op26     @0xcf1c]  st64   [r29 + 320], r22
+   5  e01b4a9a  [op26     @0xcf1c]  st64   [r29 + 312], r21
+   6  c01b4a1a  [op26     @0xcf1c]  st64   [r29 + 304], r20
+   7  a01b499a  [op26     @0xcf1c]  st64   [r29 + 296], r19
+   8  801b491a  [op26     @0xcf1c]  st64   [r29 + 288], r18
+   9  e01b409a  [op26     @0xcf1c]  st64   [r29 + 280], r17
+  10  c01b401a  [op26     @0xcf1c]  st64   [r29 + 272], r16
+  11  00c00258  [op24     @0xb890]  ld64   r19, [r4 + 0]
+  12  3001000f  [op15     @0x9868]  add64  r22, r0, 0
+  13  9c0604ed  [op45     @0xacb8]  beq    r19, r0, skip 243
+  14  38084801  [op1      @0xc43c]  ld32s  r23, [r4 + 8]
+  15  9c0e046d  [op45     @0xacb8]  beq    r23, r0, skip 241
+  16  89c00b11  [op17.44  @0x6844]  or64   r17, r7, r0
+  17  00480318  [op24     @0xb890]  ld64   r1, [r6 + 8]
+  18  801a109a  [op26     @0xcf1c]  st64   [r29 + 64], r1
+  19  00500318  [op24     @0xb890]  ld64   r1, [r6 + 16]
+  20  e01a089a  [op26     @0xcf1c]  st64   [r29 + 56], r1
+  21  00580318  [op24     @0xb890]  ld64   r1, [r6 + 24]
+  22  c01a089a  [op26     @0xcf1c]  st64   [r29 + 48], r1
+  23  0c17e7f4  [op52     @0xa0c8]  ldhi   r1, 0xfefc   ; = sext32(imm<<16)
+  24  630a08f0  [op48     @0xa278]  or64i  r21, r1, 0x6038
+  25  00400b18  [op24     @0xb890]  ld64   r1, [r6 + 32]
+  26  a01a089a  [op26     @0xcf1c]  st64   [r29 + 40], r1
+  27  00800298  [op24     @0xb890]  ld64   r2, [r5 + 0]
+  28  e01a121a  [op26     @0xcf1c]  st64   [r29 + 88], r4
+  29  00900258  [op24     @0xb890]  ld64   r18, [r4 + 16]
+  30  00400318  [op24     @0xb890]  ld64   r1, [r6 + 0]
+  31  25420391  [op17.14  @0x5624]  add64  r4, r21, r1
+  32  0c17e7f4  [op52     @0xa0c8]  ldhi   r1, 0xfefc   ; = sext32(imm<<16)
+  33  610210b0  [op48     @0xa278]  or64i  r1, r1, 0x6048
+  34  801a191a  [op26     @0xcf1c]  st64   [r29 + 96], r2
+  35  18440391  [op17.14  @0x5624]  add64  r3, r1, r2
+  36  05fe1011  [op17.0   @0x535c]  asr32  r1, r23, 31
+  37  0043d1d1  [op17.7   @0x4ff0]  shr/ror32 dual (bit27=0) dst=0 a=1 b=29 c=1
+  38  08037cd1  [op17.51  @0x59d4]  add32  r1, r1, r23
+  39  17f807fb  [op59     @0x9c6c]  add32  r2, r0, -8
+  40  08402291  [op17.10  @0x67d8]  and64  r1, r1, r2
+  41  08037b91  [op17.46  @0x5cf0]  sub32  r1, r1, r23
+  42  0808103b  [op59     @0x9c6c]  add32  r1, r1, 8
+  43  a01a119a  [op26     @0xcf1c]  st64   [r29 + 72], r3
+  44  00c00198  [op24     @0xb890]  ld64   r3, [r3 + 0]
+  45  2800080f  [op15     @0x9868]  add64  r5, r0, 1
+  46  801a429a  [op26     @0xcf1c]  st64   [r29 + 256], r5
+  47  c01a399a  [op26     @0xcf1c]  st64   [r29 + 240], r3
+  48  a8fa800f  [op15     @0x9868]  add64  r5, r29, 240
+  49  007e3011  [op17.0   @0x535c]  asr32  r3, r1, 31
+  50  10c3d1d1  [op17.7   @0x4ff0]  shr/ror32 dual (bit27=0) dst=2 a=3 b=29 c=1
+  51  18061cd1  [op17.51  @0x59d4]  add32  r3, r3, r1
+  52  10c02291  [op17.10  @0x67d8]  and64  r2, r3, r2
+  53  f0022b91  [op17.46  @0x5cf0]  sub32  r30, r1, r2
+  54  f0217cd1  [op17.51  @0x59d4]  add32  r16, r30, r23
+  55  882a003b  [op59     @0x9c6c]  add32  r1, r16, 42
+  56  0841f0c4  [op4.3    @0x85a0]  bfx    r1, r1, lsb 0, width 32
+  57  e01a389a  [op26     @0xcf1c]  st64   [r29 + 248], r1
+  58  c01a121a  [op26     @0xcf1c]  st64   [r29 + 80], r4
+  59  c9c00b11  [op17.44  @0x6844]  or64   r25, r7, r0
+  60  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+  61  810846d8  [op24     @0xb890]  ld64   r20, [r29 + 264]
+  62  9008006d  [op45     @0xacb8]  beq    r20, r0, skip 129
+  63  801b091a  [op26     @0xcf1c]  st64   [r29 + 32], r18
+  64  80480e98  [op24     @0xb890]  ld64   r1, [r29 + 40]
+  65  0d420391  [op17.14  @0x5624]  add64  r1, r21, r1
+  66  a01a089a  [op26     @0xcf1c]  st64   [r29 + 40], r1
+  67  80500e98  [op24     @0xb890]  ld64   r1, [r29 + 48]
+  68  0d420391  [op17.14  @0x5624]  add64  r1, r21, r1
+  69  e01a009a  [op26     @0xcf1c]  st64   [r29 + 24], r1
+  70  80580e98  [op24     @0xb890]  ld64   r1, [r29 + 56]
+  71  0d420391  [op17.14  @0x5624]  add64  r1, r21, r1
+  72  a01a009a  [op26     @0xcf1c]  st64   [r29 + 8], r1
+  73  80401698  [op24     @0xb890]  ld64   r1, [r29 + 64]
+  74  b5420391  [op17.14  @0x5624]  add64  r22, r21, r1
+  75  83600096  [op22     @0xcff4]  st32   [r29 + 64], r16
+  76  9008003b  [op59     @0x9c6c]  add32  r2, r16, 8
+  77  83582056  [op22     @0xcff4]  st32   [r29 + 56], r2
+  78  080140d1  [op17.3   @0x52e8]  shl32  r1, r20, 0
+  79  1c1810b5  [op53     @0x9ff8]  and32i r1, r1, 0x00f8
+  80  0841eb11  [op17.44  @0x6844]  or64   r1, r1, r30
+  81  80080090  [op16     @0xde9c]  st8    [r20 + 0], r1
+  82  9007e83b  [op59     @0x9c6c]  add32  r18, r30, 7
+  83  0c17e7f4  [op52     @0xa0c8]  ldhi   r1, 0xfefc   ; = sext32(imm<<16)
+  84  600210b0  [op48     @0xa278]  or64i  r1, r1, 0x6040
+  85  80801e98  [op24     @0xb890]  ld64   r2, [r29 + 96]
+  86  f0440391  [op17.14  @0x5624]  add64  r30, r1, r2
+  87  80032835  [op53     @0x9ff8]  and32i r16, r18, 0x0003
+  88  a008080f  [op15     @0x9868]  add64  r4, r20, 1
+  89  0c01f0c4  [op4.3    @0x85a0]  bfx    r1, r16, lsb 0, width 32
+  90  83740016  [op22     @0xcff4]  st32   [r29 + 20], r16
+  91  a8db400f  [op15     @0x9868]  add64  r21, r29, 200
+  92  907a600f  [op15     @0x9868]  add64  r2, r29, 108
+  93  836c40d6  [op22     @0xcff4]  st32   [r29 + 108], r20
+  94  80c00718  [op24     @0xb890]  ld64   r3, [r30 + 0]
+  95  801a389a  [op26     @0xcf1c]  st64   [r29 + 224], r1
+  96  e01a311a  [op26     @0xcf1c]  st64   [r29 + 216], r2
+  97  c01a0a1a  [op26     @0xcf1c]  st64   [r29 + 48], r4
+  98  c01a321a  [op26     @0xcf1c]  st64   [r29 + 208], r4
+  99  a01a319a  [op26     @0xcf1c]  st64   [r29 + 200], r3
+ 100  25800b11  [op17.44  @0x6844]  or64   r4, r22, r0
+ 101  2d400b11  [op17.44  @0x6844]  or64   r5, r21, r0
+ 102  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 103  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 104  8801003b  [op59     @0x9c6c]  add32  r1, r16, 1
+ 105  83441016  [op22     @0xcff4]  st32   [r29 + 4], r1
+ 106  0841f0c4  [op4.3    @0x85a0]  bfx    r1, r1, lsb 0, width 32
+ 107  08680391  [op17.14  @0x5624]  add64  r1, r1, r20
+ 108  100170d1  [op17.3   @0x52e8]  shl32  r2, r23, 0
+ 109  80c00718  [op24     @0xb890]  ld64   r3, [r30 + 0]
+ 110  87800b11  [op17.44  @0x6844]  or64   r16, r30, r0
+ 111  801a391a  [op26     @0xcf1c]  st64   [r29 + 224], r2
+ 112  e01b319a  [op26     @0xcf1c]  st64   [r29 + 216], r19
+ 113  c01a309a  [op26     @0xcf1c]  st64   [r29 + 208], r1
+ 114  a01a319a  [op26     @0xcf1c]  st64   [r29 + 200], r3
+ 115  25800b11  [op17.44  @0x6844]  or64   r4, r22, r0
+ 116  2d400b11  [op17.44  @0x6844]  or64   r5, r21, r0
+ 117  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 118  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 119  0ffc07fb  [op59     @0x9c6c]  add32  r1, r0, -4
+ 120  0c801291  [op17.10  @0x67d8]  and64  r1, r18, r1
+ 121  9841f0c4  [op4.3    @0x85a0]  bfx    r19, r1, lsb 0, width 32
+ 122  a8fa800f  [op15     @0x9868]  add64  r5, r29, 240
+ 123  80481698  [op24     @0xb890]  ld64   r1, [r29 + 72]
+ 124  00400098  [op24     @0xb890]  ld64   r1, [r1 + 0]
+ 125  1000080f  [op15     @0x9868]  add64  r2, r0, 1
+ 126  801a411a  [op26     @0xcf1c]  st64   [r29 + 256], r2
+ 127  e01b399a  [op26     @0xcf1c]  st64   [r29 + 248], r19
+ 128  c01a389a  [op26     @0xcf1c]  st64   [r29 + 240], r1
+ 129  81101698  [op24     @0xb890]  ld64   r4, [r29 + 80]
+ 130  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 131  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 132  0c17e7f4  [op52     @0xa0c8]  ldhi   r1, 0xfefc   ; = sext32(imm<<16)
+ 133  630208b0  [op48     @0xa278]  or64i  r1, r1, 0x6038
+ 134  83801ed8  [op24     @0xb890]  ld64   r30, [r29 + 96]
+ 135  087c0391  [op17.14  @0x5624]  add64  r1, r1, r30
+ 136  a8ba400f  [op15     @0x9868]  add64  r5, r29, 168
+ 137  00400098  [op24     @0xb890]  ld64   r1, [r1 + 0]
+ 138  e01b299a  [op26     @0xcf1c]  st64   [r29 + 184], r19
+ 139  808846d8  [op24     @0xb890]  ld64   r18, [r29 + 264]
+ 140  c01b291a  [op26     @0xcf1c]  st64   [r29 + 176], r18
+ 141  a01a289a  [op26     @0xcf1c]  st64   [r29 + 168], r1
+ 142  81080698  [op24     @0xb890]  ld64   r4, [r29 + 8]
+ 143  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 144  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 145  8804d001  [op1      @0xc43c]  ld32s  r1, [r29 + 4]
+ 146  b8021cd1  [op17.51  @0x59d4]  add32  r1, r23, r1
+ 147  0841f0c4  [op4.3    @0x85a0]  bfx    r1, r1, lsb 0, width 32
+ 148  b8680391  [op17.14  @0x5624]  add64  r23, r1, r20
+ 149  80400018  [op24     @0xb890]  ld64   r1, [r16 + 0]
+ 150  801b399a  [op26     @0xcf1c]  st64   [r29 + 224], r19
+ 151  80d806d8  [op24     @0xb890]  ld64   r19, [r29 + 24]
+ 152  e01b311a  [op26     @0xcf1c]  st64   [r29 + 216], r18
+ 153  c01b339a  [op26     @0xcf1c]  st64   [r29 + 208], r23
+ 154  a01a309a  [op26     @0xcf1c]  st64   [r29 + 200], r1
+ 155  c01b131a  [op26     @0xcf1c]  st64   [r29 + 80], r22
+ 156  25800b11  [op17.44  @0x6844]  or64   r4, r22, r0
+ 157  2d400b11  [op17.44  @0x6844]  or64   r5, r21, r0
+ 158  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 159  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 160  0c17e7f4  [op52     @0xa0c8]  ldhi   r1, 0xfefc   ; = sext32(imm<<16)
+ 161  620210b0  [op48     @0xa278]  or64i  r1, r1, 0x6050
+ 162  087c0391  [op17.14  @0x5624]  add64  r1, r1, r30
+ 163  a89ac00f  [op15     @0x9868]  add64  r5, r29, 152
+ 164  00400098  [op24     @0xb890]  ld64   r1, [r1 + 0]
+ 165  801b291a  [op26     @0xcf1c]  st64   [r29 + 160], r18
+ 166  e01a209a  [op26     @0xcf1c]  st64   [r29 + 152], r1
+ 167  24c00b11  [op17.44  @0x6844]  or64   r4, r19, r0
+ 168  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 169  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 170  8814d001  [op1      @0xc43c]  ld32s  r1, [r29 + 20]
+ 171  080010a1  [op33     @0x9e00]  sltu   r1, r1, 66   ; unsigned vs sext imm
+ 172  100c003b  [op59     @0x9c6c]  add32  r2, r0, 12
+ 173  e80820c3  [op3      @0xe088]  st16   [r29 + 104], r2
+ 174  00540014  [op20     @0xaf1c]  bne    r1, r0, skip 20?  ; NEON-gather imm TBD
+ 175  0c17e7f4  [op52     @0xa0c8]  ldhi   r1, 0xfefc   ; = sext32(imm<<16)
+ 176  600210b0  [op48     @0xa278]  or64i  r1, r1, 0x6040
+ 177  087c0391  [op17.14  @0x5624]  add64  r1, r1, r30
+ 178  00400098  [op24     @0xb890]  ld64   r1, [r1 + 0]
+ 179  1000100f  [op15     @0x9868]  add64  r2, r0, 2
+ 180  801a391a  [op26     @0xcf1c]  st64   [r29 + 224], r2
+ 181  907a400f  [op15     @0x9868]  add64  r2, r29, 104
+ 182  e01a311a  [op26     @0xcf1c]  st64   [r29 + 216], r2
+ 183  81900ed8  [op24     @0xb890]  ld64   r22, [r29 + 48]
+ 184  c01b331a  [op26     @0xcf1c]  st64   [r29 + 208], r22
+ 185  a01a309a  [op26     @0xcf1c]  st64   [r29 + 200], r1
+ 186  a8da400f  [op15     @0x9868]  add64  r5, r29, 200
+ 187  81101698  [op24     @0xb890]  ld64   r4, [r29 + 80]
+ 188  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 189  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 190  81400ed8  [op24     @0xb890]  ld64   r21, [r29 + 32]
+ 191  0013300d  [op13     @0xa420]  jmp    -> word 211
+ 192  80800016  [op22     @0xcff4]  st32   [r18 + 0], r0
+ 193  81181698  [op24     @0xb890]  ld64   r4, [r29 + 88]
+ 194  0001400d  [op13     @0xa420]  jmp    -> word 257
+ 195  0c17e7f4  [op52     @0xa0c8]  ldhi   r1, 0xfefc   ; = sext32(imm<<16)
+ 196  600210b0  [op48     @0xa278]  or64i  r1, r1, 0x6040
+ 197  087c0391  [op17.14  @0x5624]  add64  r1, r1, r30
+ 198  00400098  [op24     @0xb890]  ld64   r1, [r1 + 0]
+ 199  1000100f  [op15     @0x9868]  add64  r2, r0, 2
+ 200  801a391a  [op26     @0xcf1c]  st64   [r29 + 224], r2
+ 201  907a400f  [op15     @0x9868]  add64  r2, r29, 104
+ 202  e01a311a  [op26     @0xcf1c]  st64   [r29 + 216], r2
+ 203  c01b339a  [op26     @0xcf1c]  st64   [r29 + 208], r23
+ 204  a01a309a  [op26     @0xcf1c]  st64   [r29 + 200], r1
+ 205  a8da400f  [op15     @0x9868]  add64  r5, r29, 200
+ 206  81101698  [op24     @0xb890]  ld64   r4, [r29 + 80]
+ 207  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 208  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 209  81400ed8  [op24     @0xb890]  ld64   r21, [r29 + 32]
+ 210  81900ed8  [op24     @0xb890]  ld64   r22, [r29 + 48]
+ 211  1437e7f4  [op52     @0xa0c8]  ldhi   r18, 0xfefc   ; = sext32(imm<<16)
+ 212  e3021130  [op48     @0xa278]  or64i  r1, r18, 0x6058
+ 213  087c0391  [op17.14  @0x5624]  add64  r1, r1, r30
+ 214  00400098  [op24     @0xb890]  ld64   r1, [r1 + 0]
+ 215  a01b221a  [op26     @0xcf1c]  st64   [r29 + 136], r20
+ 216  801b221a  [op26     @0xcf1c]  st64   [r29 + 128], r20
+ 217  9038d001  [op1      @0xc43c]  ld32s  r2, [r29 + 56]
+ 218  835820d6  [op22     @0xcff4]  st32   [r29 + 120], r2
+ 219  c01a189a  [op26     @0xcf1c]  st64   [r29 + 112], r1
+ 220  a87a800f  [op15     @0x9868]  add64  r5, r29, 112
+ 221  81080e98  [op24     @0xb890]  ld64   r4, [r29 + 40]
+ 222  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 223  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 224  8890d001  [op1      @0xc43c]  ld32s  r1, [r29 + 144]
+ 225  9040d001  [op1      @0xc43c]  ld32s  r2, [r29 + 64]
+ 226  000202ed  [op45     @0xacb8]  beq    r1, r0, skip 11
+ 227  e2021130  [op48     @0xa278]  or64i  r1, r18, 0x6050
+ 228  087c0391  [op17.14  @0x5624]  add64  r1, r1, r30
+ 229  00400098  [op24     @0xb890]  ld64   r1, [r1 + 0]
+ 230  801b2a1a  [op26     @0xcf1c]  st64   [r29 + 160], r20
+ 231  e01a209a  [op26     @0xcf1c]  st64   [r29 + 152], r1
+ 232  a89ac00f  [op15     @0x9868]  add64  r5, r29, 152
+ 233  24c00b11  [op17.44  @0x6844]  or64   r4, r19, r0
+ 234  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 235  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 236  3001000f  [op15     @0x9868]  add64  r22, r0, 0
+ 237  0000400d  [op13     @0xa420]  jmp    -> word 256
+ 238  1829283b  [op59     @0x9c6c]  add32  r19, r2, 41
+ 239  e0021930  [op48     @0xa278]  or64i  r1, r18, 0x6060
+ 240  087c0391  [op17.14  @0x5624]  add64  r1, r1, r30
+ 241  00400098  [op24     @0xb890]  ld64   r1, [r1 + 0]
+ 242  97ff37fb  [op59     @0x9c6c]  add32  r2, r19, -1
+ 243  1081f0c4  [op4.3    @0x85a0]  bfx    r2, r2, lsb 0, width 32
+ 244  801a391a  [op26     @0xcf1c]  st64   [r29 + 224], r2
+ 245  e01b321a  [op26     @0xcf1c]  st64   [r29 + 216], r20
+ 246  c01b331a  [op26     @0xcf1c]  st64   [r29 + 208], r22
+ 247  a01a309a  [op26     @0xcf1c]  st64   [r29 + 200], r1
+ 248  a8da400f  [op15     @0x9868]  add64  r5, r29, 200
+ 249  81101698  [op24     @0xb890]  ld64   r4, [r29 + 80]
+ 250  cc400b11  [op17.44  @0x6844]  or64   r25, r17, r0
+ 251  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+ 252  0804003b  [op59     @0x9c6c]  add32  r1, r0, 4
+ 253  80080090  [op16     @0xde9c]  st8    [r20 + 0], r1
+ 254  81603016  [op22     @0xcff4]  st32   [r21 + 0], r19
+ 255  b5000b11  [op17.44  @0x6844]  or64   r22, r20, r0
+ 256  81181698  [op24     @0xb890]  ld64   r4, [r29 + 88]
+ 257  00090b1a  [op26     @0xcf1c]  st64   [r4 + 32], r22
+ 258  801046d8  [op24     @0xb890]  ld64   r16, [r29 + 272]
+ 259  805846d8  [op24     @0xb890]  ld64   r17, [r29 + 280]
+ 260  80804ed8  [op24     @0xb890]  ld64   r18, [r29 + 288]
+ 261  80c84ed8  [op24     @0xb890]  ld64   r19, [r29 + 296]
+ 262  81104ed8  [op24     @0xb890]  ld64   r20, [r29 + 304]
+ 263  81584ed8  [op24     @0xb890]  ld64   r21, [r29 + 312]
+ 264  818056d8  [op24     @0xb890]  ld64   r22, [r29 + 320]
+ 265  81c856d8  [op24     @0xb890]  ld64   r23, [r29 + 328]
+ 266  839056d8  [op24     @0xb890]  ld64   r30, [r29 + 336]
+ 267  83d856d8  [op24     @0xb890]  ld64   r31, [r29 + 344]
+ 268  e97b000f  [op15     @0x9868]  add64  r29, r29, 352
+ 269  07c00791  [op17.30  @0x6c40]  jmpreg r31   ; escape: ==0x4454 native-call, ==LR exit
+ 270  00000000  [op0      @0xb964]  ld32s  r0, [r0 + 0]   ; + side-store *r31ptr
+ 271  00000000  [op0      @0xb964]  ld32s  r0, [r0 + 0]   ; + side-store *r31ptr

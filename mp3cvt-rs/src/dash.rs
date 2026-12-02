@@ -11,9 +11,18 @@
 //! This port performs the equivalent operation in the open: it extracts
 //! every sample described by the `moof`/`traf` (`tfhd`/`tfdt`/`trun`)
 //! tables, then writes a plain, non-fragmented MP4 carrying the same
-//! `stsd` and sample bytes. The original's exact `jlong` return
-//! semantics were **not** recovered; this port returns the number of
-//! samples written on success (documented here, not claimed to match).
+//! `stsd` and sample bytes.
+//!
+//! The original's `jlong` return semantics **were recovered
+//! 2026-12-02** (Ghidra decompile of `DASH2MPEG::convert` @ ELF
+//! `0x7d068`, cross-checked against the AArch64 disassembly; the JNI
+//! wrapper @ ELF `0x809b4` sign-extends the `int` result via
+//! `sxtw x0, w0`): **`0` on success, a negative code on failure** —
+//! see [`DashConvertResult`]. This port's [`convert_dash_to_mpeg`]
+//! keeps its own Rust-idiomatic contract (sample count on success,
+//! typed [`Error`] on failure); the recovered native mapping is
+//! exposed as [`DashConvertResult`] for anyone bridging to the
+//! original's contract.
 
 use std::path::Path;
 
@@ -39,6 +48,106 @@ pub fn is_dash_format_path(path: &Path) -> bool {
     match std::fs::read(path) {
         Ok(data) => is_dash_format(&data),
         Err(_) => false,
+    }
+}
+
+/// The recovered return-value contract of the original's
+/// `DASH2MPEG::convert(const char*, const char*)` (ELF `0x7d068`,
+/// 1060 bytes), whose `int` result the JNI wrapper
+/// `convertDASH2MPEG` (ELF `0x809b4`) sign-extends to the Java
+/// `long`.
+///
+/// Evidence (Ghidra 12.2 decompile, 2026-12-02, verified against the
+/// AArch64 disassembly — the result is accumulated in `w22` and
+/// returned at ELF `0x7d240`): the function opens the **destination**
+/// first with `fopen(dst, "wb")`, then the **source** with
+/// `fopen(src, "rb")`, and each failure path below sets exactly one
+/// code. **`0` is the only success value** — the original does not
+/// return a sample or byte count. Code `-1` is never produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(i32)]
+pub enum DashConvertResult {
+    /// Conversion completed: the combined file was written,
+    /// including the trailing moov/sample-table rebuild.
+    Success = 0,
+    /// `fopen(src, "rb")` failed (the source is opened second,
+    /// after the destination).
+    SourceOpenFailed = -2,
+    /// `fopen(dst, "wb")` failed (the destination is opened first).
+    DestinationOpenFailed = -3,
+    /// `mp4ff_open_read` on the source returned NULL.
+    Mp4ffOpenFailed = -4,
+    /// `GetAACTrack` returned a negative track index: the source
+    /// has no AAC track.
+    NoAacTrack = -5,
+    /// The `ftyp` stage failed: `parseBox` returned NULL, the
+    /// `__dynamic_cast` to `FtypBox` failed, or the `FtypBox`
+    /// virtual write to the destination (vtable slot `+0x18`,
+    /// after `setData(box, "isom", 0x200)`) returned an even /
+    /// false result.
+    FtypBoxFailed = -6,
+    /// Writing the placeholder `free` box header (size + type via
+    /// `write_int32` / `write_data`) to the destination failed.
+    FreeBoxWriteFailed = -7,
+    /// A `combineMdat` validation/copy failure, each with its own
+    /// log line in the binary: the parsed flag at `mp4ff + 0x50`
+    /// was not 1 (`[combineMdat] mdat not readed`),
+    /// `stco_entry_count > total_moofs`
+    /// (`[combineMdat] stco_entry_count > total_moofs (%d, %d)`),
+    /// or a `copy_data` chunk copy returned false
+    /// (`[combineMdat] copy_data failed!`).
+    CombineMdatFailed = -8,
+    /// The final stage failed: the file-static helper at ELF
+    /// `0x7d48c` — which re-parses the `moov`, drops a child box,
+    /// refills the `stts`/`stsc`/`stsz`/`stco` tables from the
+    /// track (`SttsBox::setData` etc.) and saves the box tree to
+    /// the destination — returned an even / false result.
+    WriteMoovFailed = -9,
+}
+
+impl DashConvertResult {
+    /// Every code the original can produce (success first, then
+    /// the failure stages in pipeline order).
+    pub const ALL: [DashConvertResult; 9] = [
+        DashConvertResult::Success,
+        DashConvertResult::SourceOpenFailed,
+        DashConvertResult::DestinationOpenFailed,
+        DashConvertResult::Mp4ffOpenFailed,
+        DashConvertResult::NoAacTrack,
+        DashConvertResult::FtypBoxFailed,
+        DashConvertResult::FreeBoxWriteFailed,
+        DashConvertResult::CombineMdatFailed,
+        DashConvertResult::WriteMoovFailed,
+    ];
+
+    /// The native `int` code (sign-extended to `jlong` by the JNI
+    /// wrapper).
+    pub fn code(self) -> i32 {
+        self as i32
+    }
+
+    /// Decode a value returned by the original's
+    /// `convertDASH2MPEG` JNI method. `None` for any value the
+    /// original never produces — including `-1` and all positive
+    /// values.
+    pub fn from_code(code: i64) -> Option<DashConvertResult> {
+        match code {
+            0 => Some(DashConvertResult::Success),
+            -2 => Some(DashConvertResult::SourceOpenFailed),
+            -3 => Some(DashConvertResult::DestinationOpenFailed),
+            -4 => Some(DashConvertResult::Mp4ffOpenFailed),
+            -5 => Some(DashConvertResult::NoAacTrack),
+            -6 => Some(DashConvertResult::FtypBoxFailed),
+            -7 => Some(DashConvertResult::FreeBoxWriteFailed),
+            -8 => Some(DashConvertResult::CombineMdatFailed),
+            -9 => Some(DashConvertResult::WriteMoovFailed),
+            _ => None,
+        }
+    }
+
+    /// True only for [`DashConvertResult::Success`] (code `0`).
+    pub fn is_success(self) -> bool {
+        matches!(self, DashConvertResult::Success)
     }
 }
 
@@ -214,8 +323,9 @@ fn u32b(v: u32) -> [u8; 4] {
 }
 
 /// Combine a fragmented MP4's samples into a plain MP4 at `dst`.
-/// Returns the number of samples written (see module docs: the
-/// original's `jlong` semantics were not recovered).
+/// Returns the number of samples written. (This is the port's own
+/// contract; the original returns [`DashConvertResult`] codes —
+/// `0` on success, negative on failure — instead of a count.)
 pub fn convert_dash_to_mpeg(src: &Path, dst: &Path) -> CvtResult<i64> {
     let data = std::fs::read(src).map_err(|e| Error::Io(format!("{}: {e}", src.display())))?;
     if !starts_with_ftyp(&data) {

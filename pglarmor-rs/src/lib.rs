@@ -19,40 +19,53 @@
 //!   shim: op code [`OP_ENCRYPT`] (1010) and [`OP_DECRYPT`] (1011) are the
 //!   only recognised codes; anything else makes the original return `null`,
 //!   modelled here as [`BcError::UnknownOpCode`].
+//! * **Both core transforms**, recovered by lifting the bytecode-VM
+//!   programs behind the entry stubs (README §4c). They are *different*
+//!   schemes, not inverses of each other:
+//!   - `bc(1010)` (encrypt, client → server): the payload is assembled
+//!     into a padded block and encrypted with the TEA-variant CBC core
+//!     at `0x3720` (random IV/key, sample-table post-XOR, 32-byte
+//!     key/IV trailer), prefixed with the version byte `4`.
+//!     See [`tea`].
+//!   - `bc(1011)` (decrypt, server → client): the message is
+//!     `[0x04] ‖ key-block(32) ‖ body`; the AES key and CTR counter are
+//!     a fixed byte permutation of the key block, the body is
+//!     reduced-round (Nr = 6) AES-128-CTR, and the plaintext is
+//!     PKCS#7-style padded to a multiple of 16. See [`aes`].
+//!   - The reconstructed counterparts — [`decrypt_teacbc_message`]
+//!     (the server-side inverse of op 1010) and
+//!     [`encrypt_aesctr_message`] (the server-side producer of op 1011
+//!     messages) — are included for verification and interop testing.
+//!     Neither is part of `bc` itself.
 //! * The native XOR string codec (internal helper at `0x3334` in the
 //!   original) — fully recovered, see [`xor_decode`]. Its one observed use,
 //!   decoding the path `/dev/urandom`, is included as a worked vector.
 //! * The result-code constants and JSON keys of the Java wrapper class
 //!   `PglCryptUtils`, and the wrapper's error-mapping logic for the
-//!   byte-level encrypt entry point ([`cypher4_encrypt_bytes`]).
+//!   byte-level entry points ([`cypher4_encrypt_bytes`],
+//!   [`cypher4_decrypt_bytes`]).
 //! * A small standard-alphabet Base64 codec matching the two
 //!   `android.util.Base64` modes the Java wrapper uses (decode with flags
 //!   `0`, encode with flag `2` = `NO_WRAP`).
 //!
-//! ## What is explicitly NOT implemented
-//!
-//! The two core transforms behind op codes 1010 / 1011 (entry stubs at
-//! `0x35a8` and `0x3ea8`) run as programs on a custom bytecode VM
-//! (interpreter at `0x4460`). The native cryptographic core those
-//! programs call — a TEA-variant CBC layer with a sample-table
-//! post-XOR and a 32-byte key/IV trailer (helper at `0x3720`), plus
-//! AES-CTR and a repeating-XOR helper — was recovered in full by a
-//! second RE pass (see §4b of the crate README), but the VM-bytecode
-//! composition that wires the helpers into `bc` (call order,
-//! padding, AES placement, decrypt-side TEA inversion) is
-//! definitively not recoverable by static analysis, for the
-//! itemised reasons in README §4b.4. The transforms are **never
-//! faked**: [`bc`] returns [`BcError::UnsupportedCoreTransform`]
-//! for both op codes. The gzip stage of the Java string pipeline is
-//! likewise out of scope (it is plain `java.util.zip` on the Java
-//! side, and this crate is zero-dependency).
+//! The gzip stage of the Java string pipeline is out of scope (it is
+//! plain `java.util.zip` on the Java side, and this crate is
+//! zero-dependency).
 //!
 //! Verification status: **UNVERIFIED — awaiting CI.** The tests shipped
-//! with this crate were written but not run locally.
+//! with this crate were written but not run locally. The transform
+//! implementations were cross-checked against an independent Python
+//! model of the recovered VM programs and native cores (kept in
+//! `notes/`), including a FIPS-197 anchor for the AES core; no
+//! known plaintext/ciphertext pair from the real library exists, so
+//! end-to-end equivalence with the shipped binary cannot be proven
+//! from static evidence alone.
 
 #![forbid(unsafe_code)]
 
+pub mod aes;
 pub mod base64;
+pub mod tea;
 pub mod xor;
 
 pub use xor::xor_decode;
@@ -110,11 +123,21 @@ pub enum BcError {
     /// case without touching the input; the Java wrapper maps a null
     /// result to [`ENCRYPT_FAILED`] / [`DECRYPT_FAILED`].
     UnknownOpCode(i32),
-    /// The op code is valid, but the VM-bytecode composition behind
-    /// it was not recovered by static analysis (the native helpers
-    /// it calls were recovered — see README §4b) and the transform
-    /// is not reimplemented. `op` is the op code that was requested.
-    UnsupportedCoreTransform { op: i32 },
+    /// Empty input to op 1010: the native VM program bails out before
+    /// allocating anything and the transform returns `null`. (The Java
+    /// wrapper rejects empty input earlier, as [`INPUT_INVALID`].)
+    EmptyInput,
+    /// The input to op 1011 (or to a reconstructed counterpart) is not
+    /// a well-formed message: too short for the
+    /// `[version ‖ key-block ‖ body]` framing, or its padding is
+    /// invalid. The native program performs no such validation — it
+    /// would read a garbage length and corrupt its heap buffer — so
+    /// this models "not a message this transform can open".
+    MalformedInput(&'static str),
+    /// The OS randomness source (`/dev/urandom`, the same source the
+    /// original reads through its helper at `0xE840`) could not be
+    /// read while encrypting.
+    RandomnessUnavailable,
 }
 
 impl std::fmt::Display for BcError {
@@ -123,12 +146,14 @@ impl std::fmt::Display for BcError {
             BcError::UnknownOpCode(code) => {
                 write!(f, "unknown bc op code {code} (native returns null)")
             }
-            BcError::UnsupportedCoreTransform { op } => {
-                write!(
-                    f,
-                    "bc op code {op}: core transform is obfuscated in the \
-                     original and is not reimplemented"
-                )
+            BcError::EmptyInput => {
+                write!(f, "empty input (native transform returns null)")
+            }
+            BcError::MalformedInput(why) => {
+                write!(f, "malformed input: {why}")
+            }
+            BcError::RandomnessUnavailable => {
+                write!(f, "/dev/urandom could not be read")
             }
         }
     }
@@ -136,29 +161,168 @@ impl std::fmt::Display for BcError {
 
 impl std::error::Error for BcError {}
 
+fn fill_random(buf: &mut [u8]) -> Result<(), BcError> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom").map_err(|_| BcError::RandomnessUnavailable)?;
+    f.read_exact(buf).map_err(|_| BcError::RandomnessUnavailable)
+}
+
+/// The `bc(1010)` transform (VM program at `0x21A0`, native core
+/// `0x3720`): assemble the block, TEA-CBC-encrypt it, and prefix the
+/// version byte. Randomness (IV head, key, sample indices, tail) is
+/// drawn from `/dev/urandom`; the original draws the indices from a
+/// `time(0)`-seeded libc `rand()`, which is not reproducible and is
+/// not part of the wire format — the indices travel in the trailer.
+fn bc_encrypt(data: &[u8]) -> Result<Vec<u8>, BcError> {
+    if data.is_empty() {
+        return Err(BcError::EmptyInput);
+    }
+    let mut iv_rand4 = [0u8; 4];
+    let mut rnd16 = [0u8; 16];
+    let mut tail_rand = [0u8; 10];
+    let mut index_draws = [0u8; 12];
+    fill_random(&mut iv_rand4)?;
+    fill_random(&mut rnd16)?;
+    fill_random(&mut tail_rand)?;
+    fill_random(&mut index_draws)?;
+
+    let block = tea::assemble_block(data, &tail_rand);
+    let modulus = block.len().min(0xFF);
+    let mut indices = [0u8; 12];
+    for (slot, draw) in indices.iter_mut().zip(index_draws.iter()) {
+        *slot = (*draw as usize % modulus) as u8;
+    }
+    let body_trailer = tea::core_encrypt(&block, &iv_rand4, &rnd16, &indices)
+        .ok_or(BcError::MalformedInput("assembled block rejected by the core"))?;
+    let mut out = Vec::with_capacity(1 + body_trailer.len());
+    out.push(CYPHER_VERSION as u8);
+    out.extend_from_slice(&body_trailer);
+    Ok(out)
+}
+
+/// Split a 32-byte key block into the AES key and CTR counter of the
+/// `bc(1011)` scheme — a fixed byte permutation recovered from the
+/// decrypt VM program at `0x25E0`:
+///
+/// ```text
+/// key = wb[27..32] ‖ wb[0..4]  ‖ wb[7..14]
+/// ctr = wb[4..7]   ‖ wb[14..27]
+/// ```
+fn split_key_block(wb: &[u8; 32]) -> ([u8; 16], [u8; 16]) {
+    let mut key = [0u8; 16];
+    let mut ctr = [0u8; 16];
+    key[0..5].copy_from_slice(&wb[27..32]);
+    key[5..9].copy_from_slice(&wb[0..4]);
+    key[9..16].copy_from_slice(&wb[7..14]);
+    ctr[0..3].copy_from_slice(&wb[4..7]);
+    ctr[3..16].copy_from_slice(&wb[14..27]);
+    (key, ctr)
+}
+
+/// Inverse of [`split_key_block`]: interleave a key and counter into
+/// a 32-byte key block.
+fn join_key_block(key: &[u8; 16], ctr: &[u8; 16]) -> [u8; 32] {
+    let mut wb = [0u8; 32];
+    wb[27..32].copy_from_slice(&key[0..5]);
+    wb[0..4].copy_from_slice(&key[5..9]);
+    wb[7..14].copy_from_slice(&key[9..16]);
+    wb[4..7].copy_from_slice(&ctr[0..3]);
+    wb[14..27].copy_from_slice(&ctr[3..16]);
+    wb
+}
+
+/// The `bc(1011)` transform (VM program at `0x25E0`): permutation
+/// key/CTR extraction, reduced-round AES-128-CTR, PKCS#7-style unpad
+/// (the native module-2 helper at `0x2A80` reads the pad length from
+/// the last byte and zeroes that many tail bytes).
+fn bc_decrypt(data: &[u8]) -> Result<Vec<u8>, BcError> {
+    if data.len() < 34 {
+        return Err(BcError::MalformedInput(
+            "shorter than the [version ‖ key-block(32) ‖ body] framing",
+        ));
+    }
+    let mut wb = [0u8; 32];
+    wb.copy_from_slice(&data[1..33]);
+    let (key, mut ctr) = split_key_block(&wb);
+    let mut body = data[33..].to_vec();
+    let cipher = aes::Aes128::new(&key, aes::AES_NR);
+    cipher.ctr_xor(&mut ctr, &mut body);
+    let pad = *body.last().unwrap() as usize;
+    if pad == 0 || pad > 16 || pad > body.len() {
+        return Err(BcError::MalformedInput("invalid padding"));
+    }
+    body.truncate(body.len() - pad);
+    Ok(body)
+}
+
 /// The native entry point: `PglCryptUtils.bc(int, byte[]) : byte[]`.
 ///
 /// Dispatch semantics are the recovered ones:
 ///
-/// * `code == 1010` ([`OP_ENCRYPT`]) → native transform at `0x35a8`,
-///   called as `transform(input_ptr, input_len, &mut out_len, 4)`,
-///   returning a heap buffer the wrapper copies into a new `byte[]`.
-/// * `code == 1011` ([`OP_DECRYPT`]) → native transform at `0x3ea8`,
-///   same calling convention.
-/// * any other code → the original returns `null`.
+/// * `code == 1010` ([`OP_ENCRYPT`]) → native transform at `0x35a8`
+///   (TEA-CBC scheme), called as
+///   `transform(input_ptr, input_len, &mut out_len, 4)`.
+/// * `code == 1011` ([`OP_DECRYPT`]) → native transform at `0x3ea8`
+///   (AES-CTR scheme), same calling convention. The two schemes are
+///   **not** inverses of each other; see the crate-level docs.
+/// * any other code → the original returns `null`, modelled as
+///   [`BcError::UnknownOpCode`].
 ///
-/// Both transforms are bytecode VM programs in the original binary
-/// whose composition was not recovered (see the crate README, §4b),
-/// so for the two valid op codes this function returns
-/// [`BcError::UnsupportedCoreTransform`] rather than fabricating output.
 /// The native wrappers also return `null` for a null input array; that
 /// case cannot be expressed with a Rust slice and is handled one level
 /// up, in the Java-wrapper mirrors (see [`cypher4_encrypt_bytes`]).
-pub fn bc(code: i32, _data: &[u8]) -> Result<Vec<u8>, BcError> {
+pub fn bc(code: i32, data: &[u8]) -> Result<Vec<u8>, BcError> {
     match code {
-        OP_ENCRYPT | OP_DECRYPT => Err(BcError::UnsupportedCoreTransform { op: code }),
+        OP_ENCRYPT => bc_encrypt(data),
+        OP_DECRYPT => bc_decrypt(data),
         other => Err(BcError::UnknownOpCode(other)),
     }
+}
+
+/// The reconstructed server-side inverse of `bc(1010)`: open a
+/// TEA-CBC message produced by the encrypt transform. **Not** what
+/// `bc(1011)` does — the shipped client never decrypts these
+/// messages; the Pangle server does. Provided so the encrypt side
+/// can be verified end to end and so the recovered format is fully
+/// usable.
+pub fn decrypt_teacbc_message(data: &[u8]) -> Result<Vec<u8>, BcError> {
+    if data.len() < 1 + 16 + 32 {
+        return Err(BcError::MalformedInput(
+            "shorter than the [version ‖ body ‖ trailer(32)] framing",
+        ));
+    }
+    if data[0] != CYPHER_VERSION as u8 {
+        return Err(BcError::MalformedInput("unexpected version byte"));
+    }
+    let (body, trailer) = data[1..].split_at(data.len() - 1 - 32);
+    let mut trailer32 = [0u8; 32];
+    trailer32.copy_from_slice(trailer);
+    let block = tea::core_decrypt(body, &trailer32)
+        .ok_or(BcError::MalformedInput("TEA core rejected the body/trailer"))?;
+    tea::disassemble_block(&block)
+        .map(|payload| payload.to_vec())
+        .ok_or(BcError::MalformedInput("assembled block failed its integrity check"))
+}
+
+/// The reconstructed server-side producer of `bc(1011)` messages:
+/// PKCS#7-pad `plaintext` to a multiple of 16, AES-CTR-encrypt it
+/// with `key`/`counter` (reduced-round AES-128), and frame it as
+/// `[0x04] ‖ key-block ‖ body` with the key and counter interleaved
+/// into the key block by the scheme's fixed permutation. **Not** what
+/// `bc(1010)` does — the shipped client never encrypts these
+/// messages; the Pangle server does.
+pub fn encrypt_aesctr_message(key: &[u8; 16], counter: &[u8; 16], plaintext: &[u8]) -> Vec<u8> {
+    let pad = 16 - (plaintext.len() % 16);
+    let mut body = plaintext.to_vec();
+    body.extend(std::iter::repeat(pad as u8).take(pad));
+    let cipher = aes::Aes128::new(key, aes::AES_NR);
+    let mut ctr = *counter;
+    cipher.ctr_xor(&mut ctr, &mut body);
+    let mut out = Vec::with_capacity(1 + 32 + body.len());
+    out.push(CYPHER_VERSION as u8);
+    out.extend_from_slice(&join_key_block(key, counter));
+    out.extend_from_slice(&body);
+    out
 }
 
 /// Mirror of the Java wrapper method
@@ -173,12 +337,6 @@ pub fn bc(code: i32, _data: &[u8]) -> Result<Vec<u8>, BcError> {
 /// 3. `bc(1010, input)` null or throwing → `(505, null)`
 ///    ([`ENCRYPT_FAILED`])
 /// 4. otherwise → `(0, result)` ([`CRYPT_OK`])
-///
-/// Because the native core transform is unsupported in this port
-/// (see [`bc`]), step 3 currently always yields `(505, None)` for
-/// non-empty input — the same outward result the Java code produces
-/// whenever the native call fails, with the mapping logic itself
-/// faithfully reproduced.
 pub fn cypher4_encrypt_bytes(so_loaded: bool, input: Option<&[u8]>) -> (i32, Option<Vec<u8>>) {
     if !so_loaded {
         return (LOAD_SO_FAILED, None);
@@ -190,5 +348,23 @@ pub fn cypher4_encrypt_bytes(so_loaded: bool, input: Option<&[u8]>) -> (i32, Opt
     match bc(OP_ENCRYPT, data) {
         Ok(out) => (CRYPT_OK, Some(out)),
         Err(_) => (ENCRYPT_FAILED, None),
+    }
+}
+
+/// Mirror of the Java wrapper method
+/// `PglCryptUtils.cypher4Decrypt(byte[]) : Pair<Integer, byte[]>` —
+/// the same shape as [`cypher4_encrypt_bytes`], with step 3 mapping a
+/// failed `bc(1011, input)` to `(506, null)` ([`DECRYPT_FAILED`]).
+pub fn cypher4_decrypt_bytes(so_loaded: bool, input: Option<&[u8]>) -> (i32, Option<Vec<u8>>) {
+    if !so_loaded {
+        return (LOAD_SO_FAILED, None);
+    }
+    let data = match input {
+        Some(d) if !d.is_empty() => d,
+        _ => return (INPUT_INVALID, None),
+    };
+    match bc(OP_DECRYPT, data) {
+        Ok(out) => (CRYPT_OK, Some(out)),
+        Err(_) => (DECRYPT_FAILED, None),
     }
 }

@@ -355,6 +355,61 @@ fn cancelled_conversion_errors_and_removes_output() {
     let _ = std::fs::remove_file(&src);
 }
 
+// ---------- MP3_PREFER_BITRATE (recovered from classes5.dex) ----------
+
+#[test]
+fn mp3_prefer_bitrate_matches_java_constant() {
+    // com.snaptube.taskManager.M4a2Mp3Task.MP3_PREFER_BITRATE,
+    // `public static final int` in classes5.dex: second entry of the
+    // class's static_values array, encoded_value type 0x04 (INT),
+    // payload bytes 80 00 little-endian = 128.
+    assert_eq!(mp3cvt::MP3_PREFER_BITRATE, 128);
+    assert_eq!(mp3cvt::convert::MP3_PREFER_BITRATE, 128);
+    assert_eq!(mp3cvt::M4a2Mp3Task::PREFER_BITRATE, 128);
+    // The preferred value is inside the native clamp's accepted
+    // range, so it passes through clamp_bitrate unchanged.
+    assert_eq!(mp3cvt::clamp_bitrate(mp3cvt::MP3_PREFER_BITRATE), 128);
+}
+
+// ---------- DASH convert return codes (recovered from libmp3cvt.so) ----------
+
+#[test]
+fn dash_convert_result_codes_match_native() {
+    use mp3cvt::DashConvertResult as R;
+    // DASH2MPEG::convert @ ELF 0x7d068 (Ghidra decompile +
+    // disassembly): 0 on success, negative codes on failure; the
+    // JNI wrapper @ 0x809b4 sign-extends the int to jlong.
+    let expected: [(R, i32); 9] = [
+        (R::Success, 0),
+        (R::SourceOpenFailed, -2),
+        (R::DestinationOpenFailed, -3),
+        (R::Mp4ffOpenFailed, -4),
+        (R::NoAacTrack, -5),
+        (R::FtypBoxFailed, -6),
+        (R::FreeBoxWriteFailed, -7),
+        (R::CombineMdatFailed, -8),
+        (R::WriteMoovFailed, -9),
+    ];
+    assert_eq!(R::ALL.len(), expected.len());
+    for (result, code) in expected {
+        assert_eq!(result.code(), code);
+        assert_eq!(R::from_code(code as i64), Some(result));
+        assert_eq!(result.is_success(), code == 0);
+        assert!(R::ALL.contains(&result));
+    }
+    // Round-trip every declared code.
+    for result in R::ALL {
+        assert_eq!(R::from_code(result.code() as i64), Some(result));
+    }
+    // Values the original never produces: -1 (the gap in the table)
+    // and every positive value (it never returns a count).
+    assert_eq!(R::from_code(-1), None);
+    assert_eq!(R::from_code(1), None);
+    assert_eq!(R::from_code(2), None);
+    assert_eq!(R::from_code(i64::MAX), None);
+    assert_eq!(R::from_code(-10), None);
+}
+
 // ---------- DASH tests ----------
 
 fn make_fmp4() -> (Vec<u8>, Vec<Vec<u8>>) {

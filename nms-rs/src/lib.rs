@@ -12,9 +12,11 @@
 //! `meta()` body at ELF `0x3A28C` *was* recovered — see
 //! [`recovered`], which implements the evidence-backed opcodes
 //! (argument setters into native globals, the boot-id reader, and
-//! the cached-token getter) behind [`NativeBackend`]. Opcodes whose
-//! bodies depend on the Android runtime or on a still-unrecovered
-//! sub-parser remain documented-but-unimplemented in the README.
+//! the cached-token getter) behind [`NativeBackend`]. Workstream 3
+//! (same day) recovered the protobuf-style sub-parser behind
+//! opcodes 223/302 ([`proto`]) and pinned the runtime inputs of
+//! the bitmask collectors 154/156/162; opcode 224's VM-bytecode
+//! composition remains documented-but-unimplemented in the README.
 //!
 //! ```text
 //! private static native Object com.pgl.ssdk.ces.a.meta(int code,
@@ -51,6 +53,7 @@ pub mod codes;
 pub mod config;
 pub mod endpoint;
 pub mod manager;
+pub mod proto;
 pub mod recovered;
 
 use std::collections::BTreeMap;

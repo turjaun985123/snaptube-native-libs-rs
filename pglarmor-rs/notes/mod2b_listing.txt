@@ -1,0 +1,37 @@
+===== mod2_b: 36 words @ 0x2a80
+   0  efdb07cf  [op15     @0x9868]  add64  r29, r29, -64
+   1  e01b0f9a  [op26     @0xcf1c]  st64   [r29 + 56], r31
+   2  c01b089a  [op26     @0xcf1c]  st64   [r29 + 48], r17
+   3  a01b081a  [op26     @0xcf1c]  st64   [r29 + 40], r16
+   4  81000b11  [op17.44  @0x6844]  or64   r16, r4, r0
+   5  08084001  [op1      @0xc43c]  ld32s  r1, [r4 + 8]
+   6  17ff17fb  [op59     @0x9c6c]  add32  r2, r1, -1
+   7  00c00218  [op24     @0xb890]  ld64   r3, [r4 + 0]
+   8  10860391  [op17.14  @0x5624]  add64  r2, r2, r3
+   9  241807f4  [op52     @0xa0c8]  ldhi   r4, 0xff00   ; = sext32(imm<<16)
+  10  08000168  [op40     @0xc630]  ld8z   r17, [r2 + 0]
+  11  75042a30  [op48     @0xa278]  or64i  r2, r4, 0x74a8
+  12  01000298  [op24     @0xb890]  ld64   r4, [r5 + 0]
+  13  20880391  [op17.14  @0x5624]  add64  r4, r2, r4
+  14  01000218  [op24     @0xb890]  ld64   r4, [r4 + 0]
+  15  01400318  [op24     @0xb890]  ld64   r5, [r6 + 0]
+  16  801a021a  [op26     @0xcf1c]  st64   [r29 + 0], r4
+  17  3441f0c4  [op4.3    @0x85a0]  bfx    r6, r17, lsb 0, width 32
+  18  208a0391  [op17.14  @0x5624]  add64  r4, r2, r5
+  19  a81a000f  [op15     @0x9868]  add64  r5, r29, 0
+  20  e01a031a  [op26     @0xcf1c]  st64   [r29 + 24], r6
+  21  080010d1  [op17.3   @0x52e8]  shl32  r1, r1, 0
+  22  08460391  [op17.14  @0x5624]  add64  r1, r1, r3
+  23  080c1411  [op17.16  @0x57f4]  sub64  r1, r1, r6
+  24  a01a009a  [op26     @0xcf1c]  st64   [r29 + 8], r1
+  25  83500016  [op22     @0xcff4]  st32   [r29 + 16], r0
+  26  c9c00b11  [op17.44  @0x6844]  or64   r25, r7, r0
+  27  c801fc91  [op17.50  @0x6b74]  jalr   r31 <- ret, target r25  ; escape as jmpreg
+  28  802c1016  [op22     @0xcff4]  st32   [r16 + 12], r17
+  29  80080ed8  [op24     @0xb890]  ld64   r16, [r29 + 40]
+  30  80500ed8  [op24     @0xb890]  ld64   r17, [r29 + 48]
+  31  83d80ed8  [op24     @0xb890]  ld64   r31, [r29 + 56]
+  32  e85b000f  [op15     @0x9868]  add64  r29, r29, 64
+  33  07c00791  [op17.30  @0x6c40]  jmpreg r31   ; escape: ==0x4454 native-call, ==LR exit
+  34  00000000  [op0      @0xb964]  ld32s  r0, [r0 + 0]   ; + side-store *r31ptr
+  35  00000000  [op0      @0xb964]  ld32s  r0, [r0 + 0]   ; + side-store *r31ptr

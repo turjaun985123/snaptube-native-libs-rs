@@ -99,6 +99,107 @@ fn remove_and_clear() {
     assert!(kv.is_empty());
 }
 
+/// Tombstone verdict (README §3.3, binary-evidenced in libmmkv.so):
+/// the singular remove appends an entry with an empty value payload.
+#[test]
+fn remove_appends_tombstone_entry() {
+    let dir = temp_dir("tombstone");
+    let mut kv = Mmkv::open(&dir, "s").unwrap();
+    kv.set_string("a", "1").unwrap();
+    kv.remove("a").unwrap();
+    assert_eq!(kv.count(), 0);
+    drop(kv);
+
+    // File bytes: header(9) | set entry | tombstone entry.
+    //   set:       total=4, keylen=1 "a", vallen=1, "1"  -> 04 01 61 01 31
+    //   tombstone: total=3, keylen=1 "a", vallen=0       -> 03 01 61 00
+    let raw = std::fs::read(dir.join("s")).unwrap();
+    assert_eq!(&raw[0..4], &9u32.to_le_bytes());
+    assert_eq!(
+        &raw[4..],
+        &[0x04, 0x01, b'a', 0x01, b'1', 0x03, 0x01, b'a', 0x00]
+    );
+
+    // And the tombstone replays as a deletion on reopen.
+    let kv = Mmkv::open(&dir, "s").unwrap();
+    assert!(!kv.contains_key("a"));
+    assert_eq!(kv.count(), 0);
+}
+
+/// A hand-built log (not written by this crate) whose last entry for
+/// a key has an empty value payload must load with that key deleted —
+/// the loader-side tombstone handling traced in FUN_00159d18.
+#[test]
+fn hand_built_tombstone_log_loads_as_deleted() {
+    use mmkv::meta::MetaInfo;
+    let dir = temp_dir("handtomb");
+    std::fs::create_dir_all(&dir).unwrap();
+    // x = "1", then tombstone(x), then y = "2".
+    let mut region = Vec::new();
+    region.extend_from_slice(&[0x04, 0x01, b'x', 0x01, b'1']);
+    region.extend_from_slice(&[0x03, 0x01, b'x', 0x00]);
+    region.extend_from_slice(&[0x04, 0x01, b'y', 0x01, b'2']);
+    let mut data = (region.len() as u32).to_le_bytes().to_vec();
+    data.extend_from_slice(&region);
+    std::fs::write(dir.join("s"), &data).unwrap();
+    let meta = MetaInfo {
+        crc_digest: crc32::crc32(&region),
+        actual_size: region.len() as u32,
+        ..MetaInfo::default()
+    };
+    std::fs::write(dir.join("s.crc"), meta.encode()).unwrap();
+
+    let kv = Mmkv::open(&dir, "s").unwrap();
+    assert!(!kv.contains_key("x"));
+    assert_eq!(kv.get_string("y", None).as_deref(), Some("2"));
+    assert_eq!(kv.count(), 1);
+}
+
+/// Native `removeValuesForKeys` with >= 2 keys appends NO tombstones:
+/// it erases in memory and full-write-backs the live map only.
+#[test]
+fn remove_many_full_writeback_no_tombstones() {
+    let dir = temp_dir("removemany");
+    let mut kv = Mmkv::open(&dir, "s").unwrap();
+    kv.set_string("a", "1").unwrap();
+    kv.set_string("b", "2").unwrap();
+    kv.set_string("c", "3").unwrap();
+    kv.remove_many(&["a", "b"]).unwrap();
+    assert_eq!(kv.count(), 1);
+    drop(kv);
+
+    // The rewritten file holds exactly the one live entry for "c":
+    //   total=4, keylen=1 "c", vallen=1, "3" -> 04 01 63 01 33
+    let raw = std::fs::read(dir.join("s")).unwrap();
+    assert_eq!(&raw[0..4], &5u32.to_le_bytes());
+    assert_eq!(&raw[4..], &[0x04, 0x01, b'c', 0x01, b'3']);
+
+    let kv = Mmkv::open(&dir, "s").unwrap();
+    assert!(!kv.contains_key("a"));
+    assert!(!kv.contains_key("b"));
+    assert_eq!(kv.get_string("c", None).as_deref(), Some("3"));
+}
+
+/// Native `removeValuesForKeys` with exactly one key delegates to the
+/// singular remove, i.e. it DOES append a tombstone.
+#[test]
+fn remove_many_single_key_uses_tombstone() {
+    let dir = temp_dir("removemany1");
+    let mut kv = Mmkv::open(&dir, "s").unwrap();
+    kv.set_string("a", "1").unwrap();
+    kv.remove_many(&["a"]).unwrap();
+    drop(kv);
+
+    let raw = std::fs::read(dir.join("s")).unwrap();
+    assert_eq!(&raw[0..4], &9u32.to_le_bytes());
+    assert_eq!(
+        &raw[4..],
+        &[0x04, 0x01, b'a', 0x01, b'1', 0x03, 0x01, b'a', 0x00]
+    );
+    let kv = Mmkv::open(&dir, "s").unwrap();
+    assert!(!kv.contains_key("a"));
+}
+
 #[test]
 fn byte_level_format() {
     let dir = temp_dir("bytes");
