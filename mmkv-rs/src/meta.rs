@@ -7,16 +7,26 @@
 //! and a last-confirmed pair (`lastActualSize`, `lastActualCRC`, from
 //! `check [%s] error: lastActualSize %u, lastActualCRC %u`).
 //!
-//! The offsets through `actual_size` are now binary-derived (REA audit
+//! The offsets through `actual_size` are binary-derived (REA audit
 //! of `libmmkv.so`): `loadFromFile` (FUN_0014c3dc) hands 16 bytes at
 //! meta+0xc to the crypter's set-vector — the IV sits at offset 12 —
 //! and `readActualSize` (FUN_0014cb34) reads the meta actual size as a
-//! u32 at index 7 = offset 28. The native meta struct is at least 112
-//! bytes (the reset path in `loadFromFile` copies 14 qwords); the
-//! offsets of `flags` and the last-confirmed pair were *not* pinned
-//! down by the audit, so their placement below (and the 128-byte total
-//! with a zeroed tail) remains this port's choice (see README,
-//! "Evidence and limits").
+//! u32 at index 7 = offset 28. The remaining fields and the total
+//! size were pinned by the phase-3 E4 pass over the CI decompile-all
+//! of `libmmkv.so` (SnapTube RE folder, doc
+//! `11-native-libraries-coverage.md` §"libmmkv meta layout past
+//! offset 28 — CLOSED"): the MMKV_IO.cpp check lambda
+//! (FUN_0014d42c) reads `last_actual_size` (u32 @ 32) and
+//! `last_crc_digest` (u32 @ 36) and passes them to
+//! `checkFileCRCValid`, and `loadMetaInfoAndCheck` (FUN_0014c920)
+//! passes meta qword [0xd] as the `flags 0x%llx` argument — `flags`
+//! is the u64 at offset 104. The load/repair copies span exactly
+//! qwords [0]…[0xd], and no decompiled function accesses the meta
+//! struct at or beyond offset 112: **the native meta total is
+//! exactly 112 bytes**. (An earlier revision of this port wrote 128
+//! bytes with `flags` @ 40 and the last-confirmed pair @ 48/52;
+//! those placements are refuted by this evidence — see the README
+//! §8 changelog.)
 //!
 //! Layout (all integers little-endian):
 //!
@@ -27,13 +37,12 @@
 //!      8     4  sequence      bumped on every full write-back
 //!     12    16  iv            AES IV / "vector"; all-zero = no encryption
 //!     28     4  actual_size   valid bytes after the 4-byte data header
-//!     32     8  (reserved, zero)
-//!     40     8  flags
-//!     48     4  last_actual_size
-//!     52     4  last_crc_digest
-//!     56    72  (reserved, zero)
+//!     32     4  last_actual_size  last CRC-confirmed actual size
+//!     36     4  last_crc_digest   last CRC-confirmed digest
+//!     40    64  (reserved, zero)
+//!    104     8  flags
 //! ```
-//! Total: 128 bytes.
+//! Total: 112 bytes.
 
 use crate::Error;
 
@@ -41,8 +50,9 @@ use crate::Error;
 /// enum, 4 is the revision that added the `flags` field.
 pub const META_VERSION: u32 = 4;
 
-/// Total size of the meta file as written by this port.
-pub const META_FILE_SIZE: usize = 128;
+/// Total size of the meta file. The native meta struct is exactly
+/// 112 bytes (phase-3 E4 evidence; see the module docs).
+pub const META_FILE_SIZE: usize = 112;
 
 /// Flag bit (public MMKV design): per-key expiration dates are recorded
 /// inside this store. This port does not write it; it is defined so the
@@ -96,15 +106,15 @@ impl MetaInfo {
         out[8..12].copy_from_slice(&self.sequence.to_le_bytes());
         out[12..28].copy_from_slice(&self.iv);
         out[28..32].copy_from_slice(&self.actual_size.to_le_bytes());
-        out[40..48].copy_from_slice(&self.flags.to_le_bytes());
-        out[48..52].copy_from_slice(&self.last_actual_size.to_le_bytes());
-        out[52..56].copy_from_slice(&self.last_crc_digest.to_le_bytes());
+        out[32..36].copy_from_slice(&self.last_actual_size.to_le_bytes());
+        out[36..40].copy_from_slice(&self.last_crc_digest.to_le_bytes());
+        out[104..112].copy_from_slice(&self.flags.to_le_bytes());
         out
     }
 
     pub fn decode(buf: &[u8]) -> Result<MetaInfo, Error> {
-        if buf.len() < 56 {
-            return Err(Error::Malformed("meta file shorter than 56 bytes"));
+        if buf.len() < META_FILE_SIZE {
+            return Err(Error::Malformed("meta file shorter than 112 bytes"));
         }
         let u32_at = |off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
         let u64_at = |off: usize| u64::from_le_bytes(buf[off..off + 8].try_into().unwrap());
@@ -116,9 +126,9 @@ impl MetaInfo {
             sequence: u32_at(8),
             actual_size: u32_at(28),
             iv,
-            flags: u64_at(40),
-            last_actual_size: u32_at(48),
-            last_crc_digest: u32_at(52),
+            flags: u64_at(104),
+            last_actual_size: u32_at(32),
+            last_crc_digest: u32_at(36),
         })
     }
 }
@@ -140,6 +150,10 @@ mod tests {
             last_crc_digest: 43,
         };
         let bytes = m.encode();
+        // Pin the native total: exactly 112 bytes (phase-3 E4
+        // evidence — the load/repair copies span qwords [0]…[0xd]
+        // and nothing in the binary touches the struct past 112).
+        assert_eq!(META_FILE_SIZE, 112);
         assert_eq!(bytes.len(), META_FILE_SIZE);
         // Spot-check the documented (binary-derived) offsets: the IV
         // occupies 12..28 and the u32 actual_size sits at 28, right
@@ -147,8 +161,26 @@ mod tests {
         assert_eq!(&bytes[0..4], &0xCBF4_3926u32.to_le_bytes());
         assert_eq!(&bytes[12..28], &[9u8; 16]);
         assert_eq!(&bytes[28..32], &0x0102_0304u32.to_le_bytes());
+        // The last-confirmed pair sits immediately after actual_size
+        // (FUN_0014d42c), and flags is the final qword [0xd] at 104
+        // (FUN_0014c920) — not at 48/52 and 40 as an earlier revision
+        // of this port had them.
+        assert_eq!(&bytes[32..36], &42u32.to_le_bytes());
+        assert_eq!(&bytes[36..40], &43u32.to_le_bytes());
+        assert_eq!(&bytes[104..112], &FLAG_ENABLE_KEY_EXPIRE.to_le_bytes());
+        // Everything between the pair and flags is reserved zero.
+        assert!(bytes[40..104].iter().all(|&b| b == 0));
         assert_eq!(MetaInfo::decode(&bytes).unwrap(), m);
         assert!(m.has_iv());
         assert!(!MetaInfo::default().has_iv());
+    }
+
+    #[test]
+    fn meta_decode_rejects_short_files() {
+        // A native meta file is exactly 112 bytes; anything shorter
+        // cannot carry the flags qword at 104 and is malformed.
+        assert!(MetaInfo::decode(&[0u8; 111]).is_err());
+        assert!(MetaInfo::decode(&[0u8; 56]).is_err());
+        assert!(MetaInfo::decode(&[0u8; META_FILE_SIZE]).is_ok());
     }
 }

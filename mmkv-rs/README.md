@@ -173,10 +173,12 @@ Value payloads:
 
 ### 3.2 Meta file `<id>.crc`
 
-Fields (all little-endian), as implemented by this port. The offsets
-through `actual_size` are **binary-derived** (REA audit of
-`libmmkv.so`, correcting an earlier revision of this table — see the
-changelog in §8):
+Fields (all little-endian), as implemented by this port. All
+offsets and the total size are now **binary-derived** (REA audit of
+`libmmkv.so` for the fields through `actual_size`; the phase-3 E4
+decompile-all pass for the rest — correcting earlier revisions of
+this table, see the changelog in §8). The file is exactly
+**112 bytes**:
 
 | offset | size | field |
 |---|---|---|
@@ -185,11 +187,10 @@ changelog in §8):
 | 8 | 4 | `sequence` — bumped on each full write-back |
 | 12 | 16 | `iv` — AES initialisation vector; all-zero = plaintext |
 | 28 | 4 | `actual_size` (u32) |
-| 32 | 8 | reserved (zero) |
-| 40 | 8 | `flags` (bit 0 in the public design: per-key expiration enabled) |
-| 48 | 4 | `last_actual_size` |
-| 52 | 4 | `last_crc_digest` |
-| 56 | 72 | reserved (zero); file is 128 bytes as written by this port |
+| 32 | 4 | `last_actual_size` |
+| 36 | 4 | `last_crc_digest` |
+| 40 | 64 | reserved (zero) |
+| 104 | 8 | `flags` (bit 0 in the public design: per-key expiration enabled) |
 
 Evidence for the corrected rows: in `loadFromFile` (FUN_0014c3dc),
 when a crypter exists and the meta version is > 1, the binary passes
@@ -198,12 +199,19 @@ is the 16 bytes at offset **12**. In `readActualSize`
 (FUN_0014cb34) the meta actual size is read as `puVar6[7]` — a u32
 at index 7, i.e. offset **28** — and formatted with `%u`. (The old
 table's u64 size at offset 16 would have sat *inside* the IV.) The
-native meta struct is at least **112 bytes**: the reset path in
-`loadFromFile` copies it qword-by-qword through index `0xd`
-(14 qwords). This port's 128-byte file remains compatible with that
-bound. The native offsets of `flags` and the last-confirmed pair
-were not pinned down by the audit; their placement above remains
-this port's choice.
+remaining rows and the total were pinned by the phase-3 E4 pass
+(SnapTube RE folder, `11-native-libraries-coverage.md`): the
+MMKV_IO.cpp check lambda (FUN_0014d42c) reads `last_actual_size`
+(u32 @ **32**) and `last_crc_digest` (u32 @ **36**) and passes them
+to `checkFileCRCValid`, and `loadMetaInfoAndCheck` (FUN_0014c920)
+passes meta qword [0xd] as the `flags 0x%llx` argument — `flags` is
+the u64 at offset **104**. The load/repair copies span exactly
+qwords [0]…[0xd] (14 qwords) and no decompiled function accesses
+the meta struct at or beyond offset **112**, so the native total is
+exactly 112 bytes. (An earlier revision of this port wrote 128
+bytes — the native 112 plus 16 trailing bytes nothing reads — with
+`flags` @ 40 and the last-confirmed pair @ 48/52; those placements
+are refuted.)
 
 Load behaviour implemented here, following the native log messages:
 the meta file is authoritative for the actual size when present
@@ -248,14 +256,16 @@ tombstone-by-empty-value rule was in this list until the tombstone
 wave of 2026-12-02 re-derived it from the binary — see below.) The
 field layout of §3.2 through
 `actual_size` has since been re-derived from the binary by the REA
-audit (see §3.2); the offsets of `flags` and the last-confirmed pair
-remain public-design placement, not binary-derived.
+audit (see §3.2). The offsets of `flags` and the last-confirmed pair
+and the exact total size were pinned later still, by the phase-3 E4
+decompile-all pass (see §3.2) — the full §3.2 layout is now
+binary-derived.
 
-**Not recovered:** the native meta struct's exact total size and tail
-padding (the REA audit proved a lower bound of 112 bytes; this port
-writes 128 bytes with a zeroed tail), the multi-process/ashmem wire
+**Not recovered:** the multi-process/ashmem wire
 behaviour, and the expiration timestamp coding used by the `_v2`
 encoders. Those are documented gaps, not guesses dressed as facts.
+(The native meta struct's exact total size was in this list until
+the phase-3 E4 pass recovered it: exactly 112 bytes — see §3.2.)
 (The AES mode and key handling *were* recovered in the encryption
 wave — see §2.)
 
@@ -447,6 +457,28 @@ kv.sync()?;
   opened with a key, plaintext stores byte-unaffected.
 
 ## 8. Changelog
+
+- **Meta-size correction wave — meta total 112 bytes, tail offsets
+  pinned (breaking).** The phase-3 E4 pass over the CI
+  decompile-all of `libmmkv.so` (SnapTube RE folder,
+  `11-native-libraries-coverage.md`) closed the meta layout past
+  offset 28: `last_actual_size` is a u32 at offset **32** and
+  `last_crc_digest` a u32 at offset **36** (MMKV_IO.cpp check
+  lambda FUN_0014d42c, feeding `checkFileCRCValid`), and `flags`
+  is the u64 at offset **104** (`loadMetaInfoAndCheck`
+  FUN_0014c920 passes meta qword [0xd] as the `flags 0x%llx`
+  argument). The load/repair copies span exactly qwords [0]…[0xd]
+  and no decompiled function touches the struct at or beyond
+  offset 112: **the native meta total is exactly 112 bytes**, not
+  the 128 this port previously wrote (the extra 16 bytes were
+  trailing bytes nothing reads). `META_FILE_SIZE` is now 112,
+  `MetaInfo::encode`/`decode` use the pinned offsets, and decode
+  rejects files shorter than 112 bytes. Meta files written by the
+  previous revision of this port are not layout-compatible with
+  the corrected one (same caveat as the REA-audit correction
+  below). The repo INDEX total was likewise corrected in this
+  wave: 339 CI-verified tests, not 332 (that figure was the
+  unknowns-wave count).
 
 - **Tombstone wave — tombstone question CLOSED (verdict: it
   exists).** Ghidra decompilation of the remove + write-back +
