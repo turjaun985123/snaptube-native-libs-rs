@@ -80,7 +80,8 @@ recovered from evidence is stated as such in the README — never guessed.
   exist only in v7a. `libvideo_v1_v7a.so` in the v7a folder is not a library —
   it is a 15-byte text marker.
 - Test counts per crate are in each crate's README; totals across the repo:
-  14 crates, 332 CI-verified tests.
+  14 crates, 339 CI-verified tests (final-closure wave, runs 46841712645 +
+  46841815030; the earlier 332 figure was the unknowns-wave count).
 
 ## Closed-items ledger (final-closure wave, 2026-12-02) — zero open items
 
